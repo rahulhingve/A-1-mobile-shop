@@ -1,6 +1,6 @@
 {
   "name": "@pos/web",
-  "version": "0.1.0-rc.1",
+  "version": "0.1.0-rc.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,9 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@pos/shared": "0.1.0-rc.1",
+    "@pos/shared": "0.1.0-rc.2",
+    "@zxing/browser": "^0.1.5",
+    "@zxing/library": "^0.21.3",
     "dexie": "^4.0.10",
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",

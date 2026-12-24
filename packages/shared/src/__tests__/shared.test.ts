@@ -3,6 +3,7 @@ import {
   isValidImei,
   computeImeiCheckDigit,
   extractImeisFromOcrText,
+  parseScannedBoxPayload,
   formatINR,
   amountInIndianWords,
   rupeesToPaise,
@@ -36,6 +37,29 @@ describe('@pos/shared — IMEI Luhn & OCR Extraction', () => {
     `;
     const found = extractImeisFromOcrText(noisyText);
     expect(found).toEqual([imeiA, imeiB]);
+  });
+
+  it('parses single barcode, dual-IMEI box QR codes with serial, and accessory SKUs cleanly', () => {
+    const imei1 = '35426792327076' + computeImeiCheckDigit('35426792327076');
+    const imei2 = '35426792327077' + computeImeiCheckDigit('35426792327077');
+
+    // 1. Single 1D Code 128 barcode
+    expect(parseScannedBoxPayload(imei1)).toEqual({ imeis: [imei1], serialNo: null, rawCode: imei1 });
+
+    // 2. Multi-field smartphone box QR payload
+    const qrPayload = `BRAND:AIPLUS;IMEI1:${imei1};IMEI2:${imei2};S/N:R58N998877A`;
+    expect(parseScannedBoxPayload(qrPayload)).toEqual({
+      imeis: [imei1, imei2],
+      serialNo: 'R58N998877A',
+      rawCode: qrPayload,
+    });
+
+    // 3. Accessory SKU barcode (no false IMEI match)
+    expect(parseScannedBoxPayload('ACC-CHG-20W')).toEqual({
+      imeis: [],
+      serialNo: null,
+      rawCode: 'ACC-CHG-20W',
+    });
   });
 });
 

@@ -70,3 +70,41 @@ export function extractImeisFromOcrText(ocrText: string): string[] {
 
   return Array.from(candidates);
 }
+
+export interface ParsedBoxScan {
+  imeis: string[];
+  serialNo: string | null;
+  rawCode: string;
+}
+
+/**
+ * Parses a live camera barcode (Code 128/39/EAN) or QR/DataMatrix payload from a smartphone box.
+ * Supports raw 15-digit IMEI barcodes, dual-IMEI QR codes, JSON QR payloads, and accessory SKUs.
+ */
+export function parseScannedBoxPayload(raw: string): ParsedBoxScan {
+  const rawCode = raw.trim();
+  const imeis = new Set<string>();
+
+  // Match exact 15-digit numeric runs (digits optionally separated by single space/hyphen)
+  const imeiRegex = /(?<!\d)(?:\d[\s-]?){14}\d(?!\d)/g;
+  let match: RegExpExecArray | null;
+  while ((match = imeiRegex.exec(rawCode)) !== null) {
+    const digits = match[0].replace(/\D/g, '');
+    if (digits.length === 15 && isValidImei(digits)) {
+      imeis.add(digits);
+    }
+  }
+
+  let serialNo: string | null = null;
+  const snMatch = rawCode.match(/(?:S\/?N|SERIAL(?:\s*NO\.?)?)\s*[:=#-]?\s*([A-Z0-9]{6,24})/i);
+  if (snMatch?.[1]) {
+    serialNo = snMatch[1].toUpperCase();
+  }
+
+  return {
+    imeis: Array.from(imeis),
+    serialNo,
+    rawCode,
+  };
+}
+

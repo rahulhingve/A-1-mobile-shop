@@ -14,9 +14,22 @@ export interface PrintQueueEvent {
   createdAt: string;
 }
 
+export interface ScanRelayEvent {
+  type: 'scan.imei';
+  imeis: string[];
+  serialNo: string | null;
+  rawCode: string;
+  target: 'INVENTORY' | 'BILLING';
+  scannedByName: string;
+  scannedAt: string;
+}
+
+export type ShopRealtimeEvent = PrintQueueEvent | ScanRelayEvent;
+
 export interface IRealtimePublisher {
   publishPrintEvent(event: PrintQueueEvent): Promise<void>;
-  subscribe(listener: (event: PrintQueueEvent) => void): () => void;
+  publishScanEvent(event: ScanRelayEvent): Promise<void>;
+  subscribe(listener: (event: ShopRealtimeEvent) => void): () => void;
 }
 
 export class HybridRealtimePublisher implements IRealtimePublisher {
@@ -26,16 +39,24 @@ export class HybridRealtimePublisher implements IRealtimePublisher {
     this.emitter.setMaxListeners(100);
   }
 
-  subscribe(listener: (event: PrintQueueEvent) => void): () => void {
-    this.emitter.on('print_event', listener);
+  subscribe(listener: (event: ShopRealtimeEvent) => void): () => void {
+    this.emitter.on('shop_event', listener);
     return () => {
-      this.emitter.off('print_event', listener);
+      this.emitter.off('shop_event', listener);
     };
   }
 
   async publishPrintEvent(event: PrintQueueEvent): Promise<void> {
+    await this.dispatch(event);
+  }
+
+  async publishScanEvent(event: ScanRelayEvent): Promise<void> {
+    await this.dispatch(event);
+  }
+
+  private async dispatch(event: ShopRealtimeEvent): Promise<void> {
     // 1. Always emit locally for built-in SSE stream (dev / single-node)
-    this.emitter.emit('print_event', event);
+    this.emitter.emit('shop_event', event);
 
     // 2. When Pusher Channels credentials are configured, trigger live cloud push
     if (!this.env.PUSHER_APP_ID || !this.env.PUSHER_KEY || !this.env.PUSHER_SECRET) {

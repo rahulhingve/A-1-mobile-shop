@@ -6,10 +6,12 @@ import {
   rupeesToPaise,
   type BillTheme,
   type PaperSize,
+  type ParsedBoxScan,
   type QrMode,
   type SignMode,
 } from '@pos/shared';
-import { ArrowLeftRight, Plus, Printer, Receipt, Search, Trash2, WifiOff } from 'lucide-react';
+import { ArrowLeftRight, Plus, Printer, Receipt, ScanBarcode, Search, Trash2, WifiOff } from 'lucide-react';
+import { CameraBarcodeScanner } from '../components/CameraBarcodeScanner';
 import {
   apiFetch,
   type AccessoryDTO,
@@ -42,11 +44,12 @@ interface CartLine {
 interface Props {
   settings: ShopSettingsDTO;
   online: boolean;
+  relayedScan?: { imeis: string[]; serialNo: string | null; rawCode: string; scannedByName: string; seq: number } | null;
   onInvoiceCreated: (invoiceId: string) => void;
   onOutboxChanged: () => void;
 }
 
-export const BillingPosPage: React.FC<Props> = ({ settings, online, onInvoiceCreated, onOutboxChanged }) => {
+export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan, onInvoiceCreated, onOutboxChanged }) => {
   const [units, setUnits] = useState<MobileUnitDTO[]>([]);
   const [accessories, setAccessories] = useState<AccessoryDTO[]>([]);
   const [stockSearch, setStockSearch] = useState('');
@@ -88,6 +91,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, onInvoiceCre
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [offlineBanner, setOfflineBanner] = useState('');
+  const [scannerMode, setScannerMode] = useState<'CART' | 'EXCHANGE' | null>(null);
 
   useEffect(() => {
     async function load() {
@@ -132,6 +136,95 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, onInvoiceCre
       }),
     [cart, isGstInvoice, gstMode, settings.stateCode, custGstin, discountRupees, paidTotalPaise],
   );
+
+  const handleScannedItemForCart = React.useCallback(
+    (scan: ParsedBoxScan, sourceNote?: string) => {
+      setError('');
+      // 1. Match in-stock mobile by IMEI 1 or IMEI 2
+      if (scan.imeis.length > 0) {
+        const matchedUnit = units.find(
+          (u) => scan.imeis.includes(u.imei1) || (u.imei2 && scan.imeis.includes(u.imei2)),
+        );
+        if (matchedUnit) {
+          setCart((prev) => {
+            if (prev.some((c) => c.inventoryUnitId === matchedUnit.id)) return prev;
+            return [
+              ...prev,
+              {
+                key: `mob-${matchedUnit.id}`,
+                itemKind: 'MOBILE',
+                inventoryUnitId: matchedUnit.id,
+                description: `${matchedUnit.brand} ${matchedUnit.model}${
+                  matchedUnit.color || matchedUnit.ramStorage
+                    ? ` (${[matchedUnit.color, matchedUnit.ramStorage].filter(Boolean).join(', ')})`
+                    : ''
+                }`,
+                hsnCode: matchedUnit.hsnCode || '8517',
+                qty: 1,
+                unitRatePaise: matchedUnit.sellingPricePaise,
+                gstRatePercent: 18,
+                meta: {
+                  brand: matchedUnit.brand,
+                  model: matchedUnit.model,
+                  color: matchedUnit.color,
+                  ramStorage: matchedUnit.ramStorage,
+                  imei1: matchedUnit.imei1,
+                  imei2: matchedUnit.imei2,
+                  warrantyMonths: matchedUnit.warrantyMonths,
+                },
+              },
+            ];
+          });
+          setOfflineBanner(
+            `Added ${matchedUnit.brand} ${matchedUnit.model} (IMEI: ${matchedUnit.imei1}) to bill${sourceNote ? ` via ${sourceNote}` : ''}.`,
+          );
+          return;
+        }
+        setError(`Scanned IMEI (${scan.imeis[0]}) is not in available IN_STOCK inventory. Add it to Inventory first.`);
+        return;
+      }
+
+      // 2. Otherwise match accessory by exact SKU
+      const cleanSku = scan.rawCode.trim().toLowerCase();
+      const matchedAcc = accessories.find((a) => a.sku.toLowerCase() === cleanSku);
+      if (matchedAcc) {
+        setCart((prev) => {
+          const idx = prev.findIndex((c) => c.accessoryId === matchedAcc.id);
+          if (idx >= 0) {
+            return prev.map((item, i) => (i === idx ? { ...item, qty: item.qty + 1 } : item));
+          }
+          return [
+            ...prev,
+            {
+              key: `acc-${matchedAcc.id}`,
+              itemKind: 'ACCESSORY',
+              accessoryId: matchedAcc.id,
+              description: matchedAcc.name,
+              hsnCode: matchedAcc.hsnCode || '8504',
+              qty: 1,
+              unitRatePaise: matchedAcc.sellingPricePaise,
+              gstRatePercent: matchedAcc.gstRatePercent,
+            },
+          ];
+        });
+        setOfflineBanner(`Added accessory ${matchedAcc.name} to bill.`);
+        return;
+      }
+
+      setStockSearch(scan.rawCode);
+      setError(`No exact stock match for "${scan.rawCode}". Showing search results below.`);
+    },
+    [units, accessories],
+  );
+
+  // Auto-add scanned box when sent remotely from Phone-to-PC scan relay!
+  useEffect(() => {
+    if (!relayedScan) return;
+    handleScannedItemForCart(
+      { imeis: relayedScan.imeis, serialNo: relayedScan.serialNo, rawCode: relayedScan.rawCode },
+      `${relayedScan.scannedByName}'s phone`,
+    );
+  }, [relayedScan, handleScannedItemForCart]);
 
   function addMobileToCart(u: MobileUnitDTO) {
     if (cart.some((c) => c.inventoryUnitId === u.id)) return;
@@ -382,16 +475,26 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, onInvoiceCre
 
         {/* Stock Search & Quick Pick */}
         <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="mb-2.5 flex items-center justify-between">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-bold uppercase tracking-wider text-slate-500">2. Add Mobiles or Accessories</div>
-            <button
-              type="button"
-              onClick={() => setShowExchange((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
-            >
-              <ArrowLeftRight className="h-3.5 w-3.5" />
-              Add Old Phone Exchange
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setScannerMode('CART')}
+                className="btn-brand inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold"
+              >
+                <ScanBarcode className="h-3.5 w-3.5" />
+                Scan Box Barcode / QR
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowExchange((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                Old Phone Exchange
+              </button>
+            </div>
           </div>
 
           <div className="relative mb-3">
@@ -459,13 +562,23 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, onInvoiceCre
                   placeholder="Old Model (e.g. 9A 2/32) *"
                   className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                 />
-                <input
-                  maxLength={15}
-                  value={exImei}
-                  onChange={(e) => setExImei(e.target.value.replace(/\D/g, ''))}
-                  placeholder="Old IMEI (15 digits, optional)"
-                  className="rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono-num text-xs"
-                />
+                <div className="flex gap-1">
+                  <input
+                    maxLength={15}
+                    value={exImei}
+                    onChange={(e) => setExImei(e.target.value.replace(/\D/g, ''))}
+                    placeholder="Old IMEI (15 digits, optional)"
+                    className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono-num text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setScannerMode('EXCHANGE')}
+                    title="Scan old phone IMEI via camera"
+                    className="rounded border border-slate-300 bg-white px-2 text-slate-700 hover:bg-slate-100"
+                  >
+                    <ScanBarcode className="h-3.5 w-3.5" />
+                  </button>
+                </div>
                 <input
                   type="number"
                   min={1}
@@ -814,6 +927,25 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, onInvoiceCre
           </div>
         </div>
       </div>
+
+      {scannerMode && (
+        <CameraBarcodeScanner
+          title={scannerMode === 'EXCHANGE' ? 'Scan Old Exchange Phone IMEI' : 'Scan Box Barcode / QR to Add to Bill'}
+          mode="single"
+          relayTarget="BILLING"
+          onResult={(scan) => {
+            const activeMode = scannerMode;
+            setScannerMode(null);
+            if (activeMode === 'EXCHANGE') {
+              if (scan.imeis[0]) setExImei(scan.imeis[0]);
+              else setError('Scanned code did not contain a valid 15-digit IMEI.');
+            } else {
+              handleScannedItemForCart(scan);
+            }
+          }}
+          onClose={() => setScannerMode(null)}
+        />
+      )}
     </form>
   );
 };

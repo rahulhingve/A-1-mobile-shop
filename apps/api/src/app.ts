@@ -15,6 +15,7 @@ import {
   RecordPaymentSchema,
   CreateRepairJobSchema,
   UpdateRepairStatusSchema,
+  ScanRelayPayloadSchema,
   calculateBill,
   type Role,
 } from '@pos/shared';
@@ -197,7 +198,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   // =========================================================================
   // HEALTH & FIRST-RUN SETUP (ZERO HARDCODED SHOP DATA)
   // =========================================================================
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.1' }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.2' }));
 
   app.get('/api/setup/status', async (c) => {
     const owners = await db
@@ -1557,6 +1558,27 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     const now = new Date().toISOString();
     await db.update(schema.printQueue).set({ status: 'PRINTED', printedAt: now }).where(eq(schema.printQueue.id, id));
     return c.json({ ok: true });
+  });
+
+  // Phone-to-PC Live Barcode/QR Scan Relay (authenticated shop devices only!)
+  app.post('/api/scanner/relay', requireAuth, async (c) => {
+    const user = c.get('user');
+    const body = await c.req.json().catch(() => null);
+    const parsed = ScanRelayPayloadSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid scanned payload', details: parsed.error.flatten() }, 400);
+    }
+    const event = {
+      type: 'scan.imei' as const,
+      imeis: parsed.data.imeis,
+      serialNo: parsed.data.serialNo ?? null,
+      rawCode: parsed.data.rawCode,
+      target: parsed.data.target,
+      scannedByName: user.name,
+      scannedAt: new Date().toISOString(),
+    };
+    await realtime.publishScanEvent(event);
+    return c.json({ ok: true, relayed: event });
   });
 
   app.get('/api/print-queue/stream', requireAuth, (c) => {

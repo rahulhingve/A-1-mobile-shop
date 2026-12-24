@@ -50,6 +50,14 @@ const AuthenticatedPosApp: React.FC = () => {
   const [livePrintAlert, setLivePrintAlert] = useState<{ invoiceNo: string; customerName: string; invoiceId: string } | null>(
     null,
   );
+  const [relayedScan, setRelayedScan] = useState<{
+    imeis: string[];
+    serialNo: string | null;
+    rawCode: string;
+    target: 'INVENTORY' | 'BILLING';
+    scannedByName: string;
+    seq: number;
+  } | null>(null);
 
   // Apply dynamic Shop Primary Color to entire app shell!
   useEffect(() => {
@@ -127,6 +135,21 @@ const AuthenticatedPosApp: React.FC = () => {
             invoiceId: string;
           };
           setLivePrintAlert(data);
+        } catch {
+          // Ignore malformed event
+        }
+      });
+      es.addEventListener('scan.imei', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as {
+            imeis: string[];
+            serialNo: string | null;
+            rawCode: string;
+            target: 'INVENTORY' | 'BILLING';
+            scannedByName: string;
+          };
+          setRelayedScan({ ...data, seq: Date.now() });
+          setTab(data.target === 'INVENTORY' ? 'inventory' : 'billing');
         } catch {
           // Ignore malformed event
         }
@@ -300,6 +323,7 @@ const AuthenticatedPosApp: React.FC = () => {
             <BillingPosPage
               settings={settings}
               online={online}
+              relayedScan={relayedScan?.target === 'BILLING' ? relayedScan : null}
               onOutboxChanged={() => void refreshOutboxCount()}
               onInvoiceCreated={(id) => {
                 setOpenInvoiceId(id);
@@ -314,7 +338,9 @@ const AuthenticatedPosApp: React.FC = () => {
               onClearInitialInvoice={() => setOpenInvoiceId(null)}
             />
           )}
-          {tab === 'inventory' && <InventoryPage user={user} />}
+          {tab === 'inventory' && (
+            <InventoryPage user={user} relayedScan={relayedScan?.target === 'INVENTORY' ? relayedScan : null} />
+          )}
           {tab === 'khata' && <KhataPage settings={settings} />}
           {tab === 'repairs' && <RepairsPage settings={settings} />}
           {tab === 'reports' && user.role === 'OWNER' && <ReportsPage />}

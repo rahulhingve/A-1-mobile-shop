@@ -246,6 +246,14 @@ export const UpdateRepairStatusSchema = z.object({
   notes: z.string().trim().max(400).optional(),
 });
 
+// --- Phone-to-PC Live Scan Relay ---
+export const ScanRelayPayloadSchema = z.object({
+  imeis: z.array(ImeiSchema).max(2).default([]),
+  serialNo: z.string().trim().max(64).nullable().optional().default(null),
+  rawCode: z.string().trim().min(1).max(256),
+  target: z.enum(['INVENTORY', 'BILLING']).default('BILLING'),
+});
+
 // --- WhatsApp 1-Click Share Builder (Phase 1 Free Provider) ---
 export function buildWhatsAppUrl(phone10: string, message: string): string {
   const digits = phone10.replace(/\D/g, '').slice(-10);

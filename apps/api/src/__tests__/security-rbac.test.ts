@@ -6,7 +6,7 @@ import { computeImeiCheckDigit } from '@pos/shared';
 import { loadEnv } from '../env.js';
 import { createDatabase, initDatabase } from '../db/client.js';
 import { createMediaStorage } from '../services/media.js';
-import { HybridRealtimePublisher, type PrintQueueEvent } from '../services/realtime.js';
+import { HybridRealtimePublisher, type ShopRealtimeEvent } from '../services/realtime.js';
 import { SlidingWindowRateLimiter } from '../security/rateLimit.js';
 import { createApp } from '../app.js';
 
@@ -20,7 +20,7 @@ function makeValidImei(prefix14: string): string {
 
 describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () => {
   let app: ReturnType<typeof createApp>;
-  let printEvents: PrintQueueEvent[];
+  let printEvents: ShopRealtimeEvent[];
   let tmpUploadDir: string;
 
   beforeEach(async () => {
@@ -445,5 +445,28 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
       await app.request(`/api/inventory/units?q=${mobileImei}`, { headers: { Authorization: `Bearer ${owner.token}` } })
     ).json();
     expect(restored.units[0].status).toBe('IN_STOCK');
+
+    // Phone-to-PC Live Scan Relay: rejects unauthenticated (401), rejects invalid IMEI (400), relays valid scan!
+    const relayUnauth = await app.request('/api/scanner/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imeis: [mobileImei], rawCode: mobileImei, target: 'BILLING' }),
+    });
+    expect(relayUnauth.status).toBe(401);
+
+    const relayBad = await app.request('/api/scanner/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ imeis: ['123456789012345'], rawCode: '123456789012345', target: 'INVENTORY' }),
+    });
+    expect(relayBad.status).toBe(400);
+
+    const relayOk = await app.request('/api/scanner/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ imeis: [mobileImei], rawCode: mobileImei, target: 'BILLING' }),
+    });
+    expect(relayOk.status).toBe(200);
+    expect(printEvents.some((e) => e.type === 'scan.imei' && e.imeis[0] === mobileImei)).toBe(true);
   });
 });
