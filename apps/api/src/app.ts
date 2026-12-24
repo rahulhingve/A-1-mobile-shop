@@ -81,6 +81,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     'https://tauri.localhost',
     'capacitor://localhost',
     'http://localhost',
+    'https://localhost',
   ]);
 
   // 1. Strict Security Headers on every response
@@ -198,7 +199,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   // =========================================================================
   // HEALTH & FIRST-RUN SETUP (ZERO HARDCODED SHOP DATA)
   // =========================================================================
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.3' }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.4' }));
 
   app.get('/api/setup/status', async (c) => {
     const owners = await db

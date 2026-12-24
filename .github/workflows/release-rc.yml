@@ -7,16 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0-rc.3)'
+        description: 'Release tag (e.g. v0.1.0-rc.4)'
         required: true
-        default: 'v0.1.0-rc.3'
+        default: 'v0.1.0-rc.4'
 
 permissions:
   contents: write
 
 jobs:
   security-and-channel-gate:
-    name: Channel Guard, Gitleaks & Full Test Suite
+    name: Channel Guard, Gitleaks, Verify & Prepare Release
     runs-on: ubuntu-latest
     outputs:
       is_prerelease: ${{ steps.channel.outputs.is_prerelease }}
@@ -60,6 +60,23 @@ jobs:
       - run: npm ci
       - run: npm run verify
 
+      - name: Create GitHub Release (Before Concurrent Platform Builds)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${{ steps.channel.outputs.tag_name }}"
+          PRE_FLAG=""
+          if [[ "${{ steps.channel.outputs.is_prerelease }}" == "true" ]]; then
+            PRE_FLAG="--prerelease"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" $PRE_FLAG \
+              --title "Mobile Shop POS ${TAG}" \
+              --notes "Automated concurrent multi-platform build (Windows WebView2 NSIS Installer + Android APK). Passed Gitleaks secret scan, strict TypeScript, ESLint, RBAC penetration & zero-leak tests."
+          fi
+
+  # Runs CONCURRENTLY with build-android!
   build-windows:
     name: Build Windows WebView2 Installer (Tauri v2)
     needs: security-and-channel-gate
@@ -75,26 +92,34 @@ jobs:
         with:
           workspaces: './apps/desktop/src-tauri -> target'
       - run: npm ci
-      - run: npm run build -w @pos/shared && npm run build -w @pos/web
+      - name: Build Production Web Assets
+        run: npm run build -w @pos/shared && npm run build -w @pos/web
         env:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
           VITE_PUSHER_KEY: ${{ vars.VITE_PUSHER_KEY || '' }}
           VITE_PUSHER_CLUSTER: ${{ vars.VITE_PUSHER_CLUSTER || 'ap2' }}
-      - name: Build Tauri v2 Windows Bundle
-        uses: tauri-apps/tauri-action@v0
+      - name: Install Tauri CLI & Build Windows NSIS Installer
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          npm install
+          npx tauri build --bundles nsis
+      - name: Upload Windows Installer to GitHub Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: apps/desktop
-          tagName: ${{ needs.security-and-channel-gate.outputs.tag_name }}
-          releaseName: 'Mobile Shop POS ${{ needs.security-and-channel-gate.outputs.tag_name }}'
-          releaseBody: 'Automated Release Build (Windows WebView2 Installer + Android APK). Verified by Gitleaks, TypeScript strict, RBAC Security & Zero-Leak Tests.'
-          releaseDraft: false
-          prerelease: ${{ needs.security-and-channel-gate.outputs.is_prerelease == 'true' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.security-and-channel-gate.outputs.tag_name }}"
+          $exe = Get-ChildItem -Path "apps/desktop/src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1
+          if (-not $exe) { throw "NSIS .exe installer not found!" }
+          $out = "mobile-shop-pos-windows-$tag-setup.exe"
+          Copy-Item $exe.FullName $out
+          gh release upload $tag $out --clobber
 
+  # Runs CONCURRENTLY with build-windows!
   build-android:
     name: Build Android APK (Capacitor 7)
-    needs: [security-and-channel-gate, build-windows]
+    needs: security-and-channel-gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -108,12 +133,13 @@ jobs:
           java-version: '21'
       - uses: android-actions/setup-android@v3
       - run: npm ci
-      - run: npm run build -w @pos/shared && npm run build -w @pos/web
+      - name: Build Production Web Assets
+        run: npm run build -w @pos/shared && npm run build -w @pos/web
         env:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
           VITE_PUSHER_KEY: ${{ vars.VITE_PUSHER_KEY || '' }}
           VITE_PUSHER_CLUSTER: ${{ vars.VITE_PUSHER_CLUSTER || 'ap2' }}
-      - name: Package Android Project with Capacitor 7 & Camera Permissions
+      - name: Package Android APK with Capacitor 7 & Camera Permissions
         working-directory: apps/mobile
         shell: bash
         run: |
@@ -121,7 +147,6 @@ jobs:
           npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android
           npx cap sync android
-          # Inject CAMERA permission for live box barcode & QR scanning
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
             sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />|' "$MANIFEST"
@@ -129,9 +154,9 @@ jobs:
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk "../../../mobile-shop-pos-${{ needs.security-and-channel-gate.outputs.tag_name }}.apk"
-      - name: Attach Android APK to GitHub Release
+          cp app/build/outputs/apk/debug/app-debug.apk "../../../mobile-shop-pos-android-${{ needs.security-and-channel-gate.outputs.tag_name }}.apk"
+      - name: Upload Android APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${{ needs.security-and-channel-gate.outputs.tag_name }}" "mobile-shop-pos-${{ needs.security-and-channel-gate.outputs.tag_name }}.apk" --clobber
+          gh release upload "${{ needs.security-and-channel-gate.outputs.tag_name }}" "mobile-shop-pos-android-${{ needs.security-and-channel-gate.outputs.tag_name }}.apk" --clobber
