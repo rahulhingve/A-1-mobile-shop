@@ -1,0 +1,68 @@
+# ==============================================================================
+# ZERO-LEAK .gitignore — PUBLIC REPOSITORY PROTECTION
+# NEVER commit secrets, personal shop assets, customer PII, or signing keys!
+# ==============================================================================
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Private Shop Assets, Customer Bills, Signatures & Local Blueprints
+shop-related-images/
+demo-bills/
+project.md
+local-uploads/
+uploads/
+private-assets/
+
+# Signing Keys, Certificates & Keystores
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+*.mobileprovision
+key.properties
+google-services.json
+
+# Local Databases & Backups
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+backups/
+
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+coverage/
+.turbo/
+.wrangler/
+.vercel/
+*.tsbuildinfo
+
+# Tauri & Android Build Artifacts
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/mobile/android/app/build/
+apps/mobile/android/.gradle/
+apps/mobile/android/local.properties
+*.apk
+*.aab
+*.exe
+*.msi
+*.dmg
+
+# Logs & OS Files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
