@@ -1,0 +1,1685 @@
+import { Hono, type Context } from 'hono';
+import { cors } from 'hono/cors';
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+import { streamSSE } from 'hono/streaming';
+import { and, desc, eq, sql } from 'drizzle-orm';
+import type { Client } from '@libsql/client';
+import {
+  BootstrapSetupSchema,
+  LoginSchema,
+  CreateStaffSchema,
+  ShopSettingsUpdateSchema,
+  CreateMobileUnitSchema,
+  CreateAccessorySchema,
+  CreateInvoiceSchema,
+  RecordPaymentSchema,
+  CreateRepairJobSchema,
+  UpdateRepairStatusSchema,
+  calculateBill,
+  type Role,
+} from '@pos/shared';
+import type { AppEnv } from './env.js';
+import type { AppDatabase } from './db/client.js';
+import * as schema from './db/schema.js';
+import {
+  newId,
+  hashPassword,
+  verifyPassword,
+  generateSessionToken,
+  hashSessionToken,
+  generatePublicBillToken,
+  verifyPublicBillTokenFormat,
+  signMediaAccess,
+  verifyMediaAccess,
+} from './security/crypto.js';
+import { SlidingWindowRateLimiter } from './security/rateLimit.js';
+import {
+  type AuthUser,
+  sanitizeInventoryUnitForRole,
+  sanitizeAccessoryForRole,
+  sanitizeInvoiceItemForRole,
+} from './security/sanitizers.js';
+import { type IMediaStorage, getMediaScopeFromKey } from './services/media.js';
+import type { IRealtimePublisher } from './services/realtime.js';
+
+const SESSION_COOKIE = 'pos_session';
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
+
+export interface AppDeps {
+  env: AppEnv;
+  db: AppDatabase;
+  client: Client;
+  media: IMediaStorage;
+  realtime: IRealtimePublisher;
+  loginLimiter?: SlidingWindowRateLimiter;
+}
+
+type AppVariables = {
+  user: AuthUser;
+  sessionId: string;
+};
+
+function addMonthsOrDays(isoDate: string, count: number, freq: 'WEEKLY' | 'BIWEEKLY' | 'MONTHLY'): string {
+  const d = new Date(isoDate);
+  if (Number.isNaN(d.getTime())) return isoDate;
+  if (freq === 'WEEKLY') d.setDate(d.getDate() + count * 7);
+  else if (freq === 'BIWEEKLY') d.setDate(d.getDate() + count * 14);
+  else d.setMonth(d.getMonth() + count);
+  return d.toISOString().slice(0, 10);
+}
+
+export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
+  const { env, db, media, realtime } = deps;
+  const loginLimiter = deps.loginLimiter ?? new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
+  const app = new Hono<{ Variables: AppVariables }>();
+
+  const allowedOrigins = new Set([
+    ...env.CORS_ORIGINS,
+    'tauri://localhost',
+    'http://tauri.localhost',
+    'https://tauri.localhost',
+    'capacitor://localhost',
+    'http://localhost',
+  ]);
+
+  // 1. Strict Security Headers on every response
+  app.use('*', async (c, next) => {
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    if (env.NODE_ENV === 'production') {
+      c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+  });
+
+  // 2. Strict CORS Allowlist
+  app.use(
+    '/api/*',
+    cors({
+      origin: (origin) => (origin && allowedOrigins.has(origin) ? origin : ''),
+      credentials: true,
+      allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowHeaders: ['Content-Type', 'Authorization'],
+    }),
+  );
+
+  // Helpers
+  async function writeAudit(
+    userId: string | null,
+    action: string,
+    entityType: string,
+    entityId: string,
+    payload: Record<string, unknown> = {},
+  ) {
+    await db.insert(schema.auditLogs).values({
+      id: newId(),
+      userId,
+      action,
+      entityType,
+      entityId,
+      payloadJson: JSON.stringify(payload),
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  function buildSignedMediaUrl(key: string | null | undefined, role: Role | 'PUBLIC'): string | null {
+    if (!key) return null;
+    const scope = getMediaScopeFromKey(key);
+    if (!scope) return null;
+    if (scope === 'owner' && role !== 'OWNER') return null;
+    const exp = Math.floor(Date.now() / 1000) + 300; // 5-min short-lived signed URL
+    const sig = signMediaAccess(key, exp, scope, env.MEDIA_SIGNING_SECRET);
+    return `/api/media/file/${encodeURIComponent(key)}?exp=${exp}&scope=${scope}&sig=${sig}`;
+  }
+
+  async function resolveAuth(c: Context): Promise<{ user: AuthUser; sessionId: string } | null> {
+    const authHdr = c.req.header('Authorization');
+    const bearer = authHdr?.startsWith('Bearer ') ? authHdr.slice(7).trim() : undefined;
+    const cookieToken = getCookie(c, SESSION_COOKIE);
+    const rawToken = bearer || cookieToken;
+    if (!rawToken) return null;
+
+    const tokenHash = hashSessionToken(rawToken, env.SESSION_SECRET);
+    const rows = await db
+      .select({
+        sessionId: schema.sessions.id,
+        expiresAt: schema.sessions.expiresAt,
+        userId: schema.users.id,
+        name: schema.users.name,
+        phone: schema.users.phone,
+        role: schema.users.role,
+        maxDiscountPaise: schema.users.maxDiscountPaise,
+        isActive: schema.users.isActive,
+      })
+      .from(schema.sessions)
+      .innerJoin(schema.users, eq(schema.sessions.userId, schema.users.id))
+      .where(eq(schema.sessions.tokenHash, tokenHash))
+      .limit(1);
+
+    const row = rows[0];
+    if (!row || !row.isActive) return null;
+    if (new Date(row.expiresAt).getTime() <= Date.now()) {
+      await db.delete(schema.sessions).where(eq(schema.sessions.id, row.sessionId));
+      return null;
+    }
+    return {
+      sessionId: row.sessionId,
+      user: {
+        id: row.userId,
+        name: row.name,
+        phone: row.phone,
+        role: row.role as Role,
+        maxDiscountPaise: row.maxDiscountPaise,
+      },
+    };
+  }
+
+  async function requireAuth(c: Context<{ Variables: AppVariables }>, next: () => Promise<void>) {
+    const resolved = await resolveAuth(c);
+    if (!resolved) {
+      return c.json({ error: 'Unauthorized: authentication required' }, 401);
+    }
+    c.set('user', resolved.user);
+    c.set('sessionId', resolved.sessionId);
+    await next();
+  }
+
+  async function requireOwner(c: Context<{ Variables: AppVariables }>, next: () => Promise<void>) {
+    const user = c.get('user');
+    if (user.role !== 'OWNER') {
+      return c.json({ error: 'Forbidden: owner privileges required' }, 403);
+    }
+    await next();
+  }
+
+  // =========================================================================
+  // HEALTH & FIRST-RUN SETUP (ZERO HARDCODED SHOP DATA)
+  // =========================================================================
+  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.1' }));
+
+  app.get('/api/setup/status', async (c) => {
+    const owners = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(schema.users)
+      .where(eq(schema.users.role, 'OWNER'));
+    const initialized = (owners[0]?.count ?? 0) > 0;
+    return c.json({ initialized });
+  });
+
+  app.post('/api/setup/bootstrap', async (c) => {
+    const existing = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(schema.users)
+      .where(eq(schema.users.role, 'OWNER'));
+    if ((existing[0]?.count ?? 0) > 0) {
+      return c.json({ error: 'Shop is already initialized' }, 409);
+    }
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = BootstrapSetupSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const now = new Date().toISOString();
+    const ownerId = newId();
+    const passwordHash = await hashPassword(d.password);
+
+    await db.transaction(async (tx) => {
+      await tx.insert(schema.users).values({
+        id: ownerId,
+        name: d.ownerName,
+        phone: d.ownerPhone,
+        passwordHash,
+        role: 'OWNER',
+        maxDiscountPaise: 500_000_00,
+        isActive: 1,
+        createdAt: now,
+      });
+
+      const prefix = `${d.shopName.replace(/[^A-Za-z0-9]/g, '').slice(0, 4).toUpperCase() || 'POS'}-${new Date().getFullYear()}-`;
+
+      await tx.insert(schema.shopSettings).values({
+        id: 1,
+        shopName: d.shopName,
+        tagline: d.tagline,
+        proprietorName: d.ownerName,
+        address: d.address,
+        phone: d.shopPhone,
+        gstin: d.gstin,
+        stateCode: d.stateCode,
+        upiId: d.upiId,
+        invoicePrefix: prefix,
+        nextInvoiceSeq: d.startingInvoiceSeq,
+        defaultGstEnabled: 0,
+        defaultGstMode: 'INCLUSIVE',
+        defaultTheme: 'modern-blue',
+        defaultPaperSize: 'A4',
+        defaultSignMode: 'DIGITAL',
+        defaultQrMode: 'DYNAMIC_BALANCE',
+        primaryColor: d.primaryColor,
+        declarationText:
+          'Goods once sold will not be taken back or exchanged. Brand warranty is valid at authorized service centers with original box and invoice.',
+        updatedAt: now,
+      });
+    });
+
+    // Auto-issue session for newly created Owner
+    const rawToken = generateSessionToken();
+    const tokenHash = hashSessionToken(rawToken, env.SESSION_SECRET);
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+    await db.insert(schema.sessions).values({
+      id: newId(),
+      userId: ownerId,
+      tokenHash,
+      userAgent: c.req.header('User-Agent') ?? '',
+      ipAddress: c.req.header('x-forwarded-for') ?? '',
+      expiresAt,
+      createdAt: now,
+    });
+
+    setCookie(c, SESSION_COOKIE, rawToken, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: env.NODE_ENV === 'production',
+      path: '/',
+      maxAge: Math.floor(SESSION_TTL_MS / 1000),
+    });
+
+    await writeAudit(ownerId, 'SHOP_BOOTSTRAP', 'shop_settings', '1', { shopName: d.shopName });
+    return c.json(
+      {
+        token: rawToken,
+        user: { id: ownerId, name: d.ownerName, phone: d.ownerPhone, role: 'OWNER' },
+      },
+      201,
+    );
+  });
+
+  // =========================================================================
+  // AUTHENTICATION (RATE-LIMITED SCRYPT + REVOCABLE SESSIONS)
+  // =========================================================================
+  app.post('/api/auth/login', async (c) => {
+    const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || 'local';
+    const body = await c.req.json().catch(() => null);
+    const parsed = LoginSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid credentials format' }, 400);
+    }
+
+    const rateKey = `${ip}:${parsed.data.phone}`;
+    const limit = loginLimiter.check(rateKey);
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec));
+      return c.json({ error: 'Too many login attempts. Please try again later.' }, 429);
+    }
+
+    const found = await db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.phone, parsed.data.phone))
+      .limit(1);
+
+    const user = found[0];
+    if (!user || !user.isActive) {
+      return c.json({ error: 'Invalid phone number or password' }, 401);
+    }
+
+    const ok = await verifyPassword(parsed.data.password, user.passwordHash);
+    if (!ok) {
+      return c.json({ error: 'Invalid phone number or password' }, 401);
+    }
+
+    loginLimiter.reset(rateKey);
+    const rawToken = generateSessionToken();
+    const tokenHash = hashSessionToken(rawToken, env.SESSION_SECRET);
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+
+    await db.insert(schema.sessions).values({
+      id: newId(),
+      userId: user.id,
+      tokenHash,
+      userAgent: c.req.header('User-Agent') ?? '',
+      ipAddress: ip,
+      expiresAt,
+      createdAt: now,
+    });
+
+    setCookie(c, SESSION_COOKIE, rawToken, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: env.NODE_ENV === 'production',
+      path: '/',
+      maxAge: Math.floor(SESSION_TTL_MS / 1000),
+    });
+
+    await writeAudit(user.id, 'AUTH_LOGIN', 'user', user.id, { ip });
+
+    return c.json({
+      token: rawToken,
+      user: {
+        id: user.id,
+        name: user.name,
+        phone: user.phone,
+        role: user.role,
+        maxDiscountPaise: user.maxDiscountPaise,
+      },
+    });
+  });
+
+  app.post('/api/auth/logout', requireAuth, async (c) => {
+    const sid = c.get('sessionId');
+    await db.delete(schema.sessions).where(eq(schema.sessions.id, sid));
+    deleteCookie(c, SESSION_COOKIE, { path: '/' });
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (c) => {
+    return c.json({ user: c.get('user') });
+  });
+
+  // =========================================================================
+  // STAFF MANAGEMENT (OWNER ONLY)
+  // =========================================================================
+  app.get('/api/staff', requireAuth, requireOwner, async (c) => {
+    const list = await db
+      .select({
+        id: schema.users.id,
+        name: schema.users.name,
+        phone: schema.users.phone,
+        role: schema.users.role,
+        maxDiscountPaise: schema.users.maxDiscountPaise,
+        isActive: schema.users.isActive,
+        createdAt: schema.users.createdAt,
+      })
+      .from(schema.users)
+      .orderBy(desc(schema.users.createdAt));
+    return c.json({ staff: list });
+  });
+
+  app.post('/api/staff', requireAuth, requireOwner, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = CreateStaffSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const existing = await db
+      .select({ id: schema.users.id })
+      .from(schema.users)
+      .where(eq(schema.users.phone, parsed.data.phone))
+      .limit(1);
+    if (existing.length > 0) {
+      return c.json({ error: 'A user with this phone number already exists' }, 409);
+    }
+
+    const id = newId();
+    const now = new Date().toISOString();
+    const passwordHash = await hashPassword(parsed.data.password);
+    await db.insert(schema.users).values({
+      id,
+      name: parsed.data.name,
+      phone: parsed.data.phone,
+      passwordHash,
+      role: 'STAFF',
+      maxDiscountPaise: parsed.data.maxDiscountPaise,
+      isActive: 1,
+      createdAt: now,
+    });
+    await writeAudit(c.get('user').id, 'STAFF_CREATE', 'user', id, { name: parsed.data.name });
+    return c.json(
+      {
+        staff: {
+          id,
+          name: parsed.data.name,
+          phone: parsed.data.phone,
+          role: 'STAFF',
+          maxDiscountPaise: parsed.data.maxDiscountPaise,
+          isActive: 1,
+        },
+      },
+      201,
+    );
+  });
+
+  app.patch('/api/staff/:id', requireAuth, requireOwner, async (c) => {
+    const targetId = c.req.param('id') ?? '';
+    if (!targetId) return c.json({ error: 'Invalid staff ID' }, 400);
+    const body = await c.req.json().catch(() => ({}));
+    const updates: Partial<typeof schema.users.$inferInsert> = {};
+    if (typeof body.isActive === 'boolean') updates.isActive = body.isActive ? 1 : 0;
+    if (typeof body.maxDiscountPaise === 'number' && body.maxDiscountPaise >= 0) {
+      updates.maxDiscountPaise = Math.round(body.maxDiscountPaise);
+    }
+    if (Object.keys(updates).length === 0) return c.json({ error: 'No valid fields' }, 400);
+
+    await db.update(schema.users).set(updates).where(and(eq(schema.users.id, targetId), eq(schema.users.role, 'STAFF')));
+    if (updates.isActive === 0) {
+      await db.delete(schema.sessions).where(eq(schema.sessions.userId, targetId));
+    }
+    await writeAudit(c.get('user').id, 'STAFF_UPDATE', 'user', targetId, updates);
+    return c.json({ ok: true });
+  });
+
+  // =========================================================================
+  // SHOP SETTINGS (CUSTOM PRIMARY COLOR, ALL 4 BILL TEMPLATES, LOGO & SIGN)
+  // =========================================================================
+  app.get('/api/settings', requireAuth, async (c) => {
+    const rows = await db.select().from(schema.shopSettings).where(eq(schema.shopSettings.id, 1)).limit(1);
+    const s = rows[0];
+    if (!s) return c.json({ error: 'Shop not initialized' }, 404);
+    const role = c.get('user').role;
+    return c.json({
+      settings: {
+        ...s,
+        defaultGstEnabled: Boolean(s.defaultGstEnabled),
+        logoUrl: buildSignedMediaUrl(s.logoMediaKey, role),
+        signatureUrl: buildSignedMediaUrl(s.signatureMediaKey, 'OWNER'), // Needed on printed bills for authenticated shop users
+      },
+    });
+  });
+
+  app.patch('/api/settings', requireAuth, requireOwner, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = ShopSettingsUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const updates: Partial<typeof schema.shopSettings.$inferInsert> = {
+      updatedAt: new Date().toISOString(),
+    };
+    if (d.shopName !== undefined) updates.shopName = d.shopName;
+    if (d.tagline !== undefined) updates.tagline = d.tagline;
+    if (d.proprietorName !== undefined) updates.proprietorName = d.proprietorName;
+    if (d.address !== undefined) updates.address = d.address;
+    if (d.phone !== undefined) updates.phone = d.phone;
+    if (d.gstin !== undefined) updates.gstin = d.gstin;
+    if (d.stateCode !== undefined) updates.stateCode = d.stateCode;
+    if (d.upiId !== undefined) updates.upiId = d.upiId;
+    if (d.invoicePrefix !== undefined) updates.invoicePrefix = d.invoicePrefix;
+    if (d.nextInvoiceSeq !== undefined) updates.nextInvoiceSeq = d.nextInvoiceSeq;
+    if (d.defaultGstEnabled !== undefined) updates.defaultGstEnabled = d.defaultGstEnabled ? 1 : 0;
+    if (d.defaultGstMode !== undefined) updates.defaultGstMode = d.defaultGstMode;
+    if (d.defaultTheme !== undefined) updates.defaultTheme = d.defaultTheme;
+    if (d.defaultPaperSize !== undefined) updates.defaultPaperSize = d.defaultPaperSize;
+    if (d.defaultSignMode !== undefined) updates.defaultSignMode = d.defaultSignMode;
+    if (d.defaultQrMode !== undefined) updates.defaultQrMode = d.defaultQrMode;
+    if (d.primaryColor !== undefined) updates.primaryColor = d.primaryColor;
+    if (d.declarationText !== undefined) updates.declarationText = d.declarationText;
+    if (d.logoMediaKey !== undefined) updates.logoMediaKey = d.logoMediaKey;
+    if (d.signatureMediaKey !== undefined) updates.signatureMediaKey = d.signatureMediaKey;
+
+    await db.update(schema.shopSettings).set(updates).where(eq(schema.shopSettings.id, 1));
+    await writeAudit(c.get('user').id, 'SETTINGS_UPDATE', 'shop_settings', '1', { keys: Object.keys(d) });
+    const rows = await db.select().from(schema.shopSettings).where(eq(schema.shopSettings.id, 1)).limit(1);
+    const s = rows[0]!;
+    return c.json({
+      settings: {
+        ...s,
+        defaultGstEnabled: Boolean(s.defaultGstEnabled),
+        logoUrl: buildSignedMediaUrl(s.logoMediaKey, 'OWNER'),
+        signatureUrl: buildSignedMediaUrl(s.signatureMediaKey, 'OWNER'),
+      },
+    });
+  });
+
+  // =========================================================================
+  // PRIVATE MEDIA UPLOAD & SHORT-LIVED HMAC-SIGNED ACCESS
+  // =========================================================================
+  app.post('/api/media/upload', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body.dataBase64 !== 'string') {
+      return c.json({ error: 'Missing base64 image payload' }, 400);
+    }
+    const scope = body.scope === 'owner' ? 'owner' : 'shop';
+    const rawB64 = body.dataBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+    const buffer = Buffer.from(rawB64, 'base64');
+
+    try {
+      const stored = await media.save(buffer, scope);
+      await writeAudit(c.get('user').id, 'MEDIA_UPLOAD', 'media', stored.key, { scope, sizeBytes: stored.sizeBytes });
+      const url = buildSignedMediaUrl(stored.key, c.get('user').role);
+      return c.json({ key: stored.key, mimeType: stored.mimeType, sizeBytes: stored.sizeBytes, signedUrl: url }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Upload rejected' }, 400);
+    }
+  });
+
+  app.get('/api/media/file/:key', async (c) => {
+    const key = c.req.param('key') ?? '';
+    const exp = Number(c.req.query('exp'));
+    const scope = c.req.query('scope') === 'owner' ? 'owner' : 'shop';
+    const sig = c.req.query('sig') ?? '';
+
+    const keyScope = getMediaScopeFromKey(key);
+    if (!keyScope || keyScope !== scope) {
+      return c.json({ error: 'Invalid media key' }, 400);
+    }
+    if (!verifyMediaAccess(key, exp, scope, sig, env.MEDIA_SIGNING_SECRET)) {
+      return c.json({ error: 'Forbidden: invalid or expired media signature' }, 403);
+    }
+    const file = await media.read(key);
+    if (!file) return c.json({ error: 'Media not found' }, 404);
+
+    return new Response(new Uint8Array(file.buffer), {
+      status: 200,
+      headers: {
+        'Content-Type': file.mimeType,
+        'Cache-Control': 'private, max-age=120',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  });
+
+  // Owner-only helper to request signed URL for private customer ID proofs
+  app.get('/api/media/sign/:key', requireAuth, requireOwner, (c) => {
+    const key = c.req.param('key') ?? '';
+    const url = buildSignedMediaUrl(key, 'OWNER');
+    if (!url) return c.json({ error: 'Invalid key' }, 400);
+    return c.json({ signedUrl: url });
+  });
+
+  // =========================================================================
+  // INVENTORY — SERIALIZED MOBILES (NEW + SECOND-HAND / EXCHANGE)
+  // =========================================================================
+  app.get('/api/inventory/units', requireAuth, async (c) => {
+    const statusFilter = c.req.query('status');
+    const unitTypeFilter = c.req.query('unitType');
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+
+    const rows = await db.select().from(schema.inventoryUnits).orderBy(desc(schema.inventoryUnits.createdAt));
+    const role = c.get('user').role;
+
+    const filtered = rows
+      .filter((u) => (!statusFilter || u.status === statusFilter) && (!unitTypeFilter || u.unitType === unitTypeFilter))
+      .filter((u) => {
+        if (!q) return true;
+        return (
+          u.imei1.toLowerCase().includes(q) ||
+          u.imei2.toLowerCase().includes(q) ||
+          u.brand.toLowerCase().includes(q) ||
+          u.model.toLowerCase().includes(q)
+        );
+      })
+      .map((u) => sanitizeInventoryUnitForRole(u as unknown as Record<string, unknown>, role));
+
+    return c.json({ units: filtered });
+  });
+
+  app.post('/api/inventory/units', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = CreateMobileUnitSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const dup = await db
+      .select({ id: schema.inventoryUnits.id })
+      .from(schema.inventoryUnits)
+      .where(eq(schema.inventoryUnits.imei1, d.imei1))
+      .limit(1);
+    if (dup.length > 0) {
+      return c.json({ error: 'This IMEI 1 already exists in inventory' }, 409);
+    }
+
+    const now = new Date().toISOString();
+    const id = newId();
+    const record = {
+      id,
+      unitType: d.unitType,
+      brand: d.brand,
+      model: d.model,
+      color: d.color,
+      ramStorage: d.ramStorage,
+      imei1: d.imei1,
+      imei2: d.imei2 || '',
+      serialNo: d.serialNo,
+      hsnCode: d.hsnCode || '8517',
+      supplierName: d.supplierName,
+      supplierInvoiceNo: d.supplierInvoiceNo,
+      purchasePricePaise: d.purchasePricePaise,
+      sellingPricePaise: d.sellingPricePaise,
+      warrantyMonths: d.warrantyMonths,
+      conditionNotes: d.conditionNotes,
+      boxPhotoKey: d.boxPhotoKey ?? null,
+      buybackCustomerId: null,
+      buybackIdProofKey: d.buybackIdProofKey ?? null,
+      status: 'IN_STOCK',
+      mdmEligible: 0,
+      mdmDeviceId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await db.insert(schema.inventoryUnits).values(record);
+    await writeAudit(c.get('user').id, 'UNIT_CREATE', 'inventory_unit', id, { imei1: d.imei1, unitType: d.unitType });
+
+    return c.json({ unit: sanitizeInventoryUnitForRole(record, c.get('user').role) }, 201);
+  });
+
+  // =========================================================================
+  // INVENTORY — ACCESSORIES & SPARE PARTS
+  // =========================================================================
+  app.get('/api/inventory/accessories', requireAuth, async (c) => {
+    const rows = await db
+      .select()
+      .from(schema.inventoryAccessories)
+      .orderBy(desc(schema.inventoryAccessories.updatedAt));
+    const role = c.get('user').role;
+    return c.json({
+      accessories: rows.map((a) => sanitizeAccessoryForRole(a as unknown as Record<string, unknown>, role)),
+    });
+  });
+
+  app.post('/api/inventory/accessories', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = CreateAccessorySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const dup = await db
+      .select({ id: schema.inventoryAccessories.id })
+      .from(schema.inventoryAccessories)
+      .where(eq(schema.inventoryAccessories.sku, d.sku))
+      .limit(1);
+    if (dup.length > 0) return c.json({ error: 'SKU already exists' }, 409);
+
+    const id = newId();
+    const now = new Date().toISOString();
+    const record = { id, ...d, updatedAt: now };
+    await db.insert(schema.inventoryAccessories).values(record);
+    await writeAudit(c.get('user').id, 'ACCESSORY_CREATE', 'inventory_accessory', id, { sku: d.sku, qty: d.stockQty });
+    return c.json({ accessory: sanitizeAccessoryForRole(record, c.get('user').role) }, 201);
+  });
+
+  app.patch('/api/inventory/accessories/:id/stock', requireAuth, async (c) => {
+    const id = c.req.param('id') ?? '';
+    if (!id) return c.json({ error: 'Invalid ID' }, 400);
+    const body = await c.req.json().catch(() => ({}));
+    const delta = Number(body.deltaQty);
+    if (!Number.isInteger(delta) || delta === 0) {
+      return c.json({ error: 'Provide non-zero integer deltaQty' }, 400);
+    }
+    const existing = await db
+      .select()
+      .from(schema.inventoryAccessories)
+      .where(eq(schema.inventoryAccessories.id, id))
+      .limit(1);
+    const acc = existing[0];
+    if (!acc) return c.json({ error: 'Accessory not found' }, 404);
+    const nextQty = acc.stockQty + delta;
+    if (nextQty < 0) return c.json({ error: 'Stock cannot go below zero' }, 400);
+
+    await db
+      .update(schema.inventoryAccessories)
+      .set({ stockQty: nextQty, updatedAt: new Date().toISOString() })
+      .where(eq(schema.inventoryAccessories.id, id));
+    await writeAudit(c.get('user').id, 'ACCESSORY_STOCK_ADJUST', 'inventory_accessory', id, { delta, nextQty });
+    return c.json({ ok: true, stockQty: nextQty });
+  });
+
+  // =========================================================================
+  // BILLING / INVOICES (ATOMIC TRANSACTION + EXCHANGE + UDHAR + EMI + PRINT QUEUE)
+  // =========================================================================
+  app.get('/api/invoices', requireAuth, async (c) => {
+    const rows = await db
+      .select({
+        invoice: schema.invoices,
+        customerName: schema.customers.name,
+        customerPhone: schema.customers.phone,
+      })
+      .from(schema.invoices)
+      .innerJoin(schema.customers, eq(schema.invoices.customerId, schema.customers.id))
+      .orderBy(desc(schema.invoices.billedAt))
+      .limit(200);
+
+    return c.json({
+      invoices: rows.map((r) => ({
+        ...r.invoice,
+        isGstInvoice: Boolean(r.invoice.isGstInvoice),
+        customerName: r.customerName,
+        customerPhone: r.customerPhone,
+      })),
+    });
+  });
+
+  app.get('/api/invoices/:id', requireAuth, async (c) => {
+    const id = c.req.param('id') ?? '';
+    if (!id) return c.json({ error: 'Invalid ID' }, 400);
+    const role = c.get('user').role;
+    const invRows = await db.select().from(schema.invoices).where(eq(schema.invoices.id, id)).limit(1);
+    const inv = invRows[0];
+    if (!inv) return c.json({ error: 'Invoice not found' }, 404);
+
+    const [custRows, itemRows, payRows, settingsRows, creatorRows] = await Promise.all([
+      db.select().from(schema.customers).where(eq(schema.customers.id, inv.customerId)).limit(1),
+      db.select().from(schema.invoiceItems).where(eq(schema.invoiceItems.invoiceId, inv.id)),
+      db.select().from(schema.payments).where(eq(schema.payments.invoiceId, inv.id)),
+      db.select().from(schema.shopSettings).where(eq(schema.shopSettings.id, 1)).limit(1),
+      db.select({ name: schema.users.name, role: schema.users.role }).from(schema.users).where(eq(schema.users.id, inv.createdBy)).limit(1),
+    ]);
+
+    const s = settingsRows[0];
+    return c.json({
+      invoice: { ...inv, isGstInvoice: Boolean(inv.isGstInvoice) },
+      customer: custRows[0] ?? null,
+      billedBy: creatorRows[0] ?? null,
+      items: itemRows.map((it) => ({
+        ...sanitizeInvoiceItemForRole(it as unknown as Record<string, unknown>, role),
+        meta: JSON.parse(it.metaJson || '{}'),
+      })),
+      payments: payRows,
+      shop: s
+        ? {
+            shopName: s.shopName,
+            tagline: s.tagline,
+            proprietorName: s.proprietorName,
+            address: s.address,
+            phone: s.phone,
+            gstin: s.gstin,
+            stateCode: s.stateCode,
+            upiId: s.upiId,
+            declarationText: s.declarationText,
+            logoUrl: buildSignedMediaUrl(s.logoMediaKey, role),
+            signatureUrl: buildSignedMediaUrl(s.signatureMediaKey, 'OWNER'),
+          }
+        : null,
+    });
+  });
+
+  app.post('/api/invoices', requireAuth, async (c) => {
+    const user = c.get('user');
+    const body = await c.req.json().catch(() => null);
+    const parsed = CreateInvoiceSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+
+    // RBAC Check: Staff discount cap enforced strictly on server!
+    if (user.role === 'STAFF' && d.discountPaise > user.maxDiscountPaise) {
+      return c.json(
+        {
+          error: `Forbidden: discount exceeds staff limit of ₹${(user.maxDiscountPaise / 100).toFixed(2)}`,
+        },
+        403,
+      );
+    }
+
+    const settingsRows = await db.select().from(schema.shopSettings).where(eq(schema.shopSettings.id, 1)).limit(1);
+    const settings = settingsRows[0];
+    if (!settings) return c.json({ error: 'Shop settings not initialized' }, 400);
+
+    const paidTotalPaise = d.payments.reduce((acc, p) => acc + p.amountPaise, 0);
+    const calc = calculateBill({
+      items: d.items.map((it) => ({
+        itemKind: it.itemKind,
+        hsnCode: it.hsnCode,
+        qty: it.qty,
+        unitRatePaise: it.unitRatePaise,
+        gstRatePercent: it.gstRatePercent,
+      })),
+      isGstInvoice: d.isGstInvoice,
+      gstMode: d.gstMode,
+      shopStateCode: settings.stateCode,
+      placeOfSupply: d.placeOfSupply || settings.stateCode,
+      discountPaise: d.discountPaise,
+      paidTotalPaise,
+    });
+
+    if (paidTotalPaise > calc.grandTotalPaise) {
+      return c.json({ error: 'Total payment cannot exceed invoice grand total' }, 400);
+    }
+
+    const now = new Date().toISOString();
+    const invoiceId = newId();
+    const publicShareToken = generatePublicBillToken(invoiceId, env.PUBLIC_BILL_SIGNING_SECRET);
+
+    let finalInvoiceNo = '';
+    let resolvedCustomerId = '';
+    let createdPrintJobId: string | null = null;
+
+    try {
+      await db.transaction(async (tx) => {
+        // 1. Upsert Customer by ID or 10-digit phone
+        if (d.customer.id) {
+          resolvedCustomerId = d.customer.id;
+        } else {
+          const existingCust = await tx
+            .select()
+            .from(schema.customers)
+            .where(eq(schema.customers.phone, d.customer.phone))
+            .limit(1);
+          if (existingCust[0]) {
+            resolvedCustomerId = existingCust[0].id;
+            await tx
+              .update(schema.customers)
+              .set({
+                name: d.customer.name,
+                address: d.customer.address || existingCust[0].address,
+                gstin: d.customer.gstin || existingCust[0].gstin,
+                updatedAt: now,
+              })
+              .where(eq(schema.customers.id, resolvedCustomerId));
+          } else {
+            resolvedCustomerId = newId();
+            await tx.insert(schema.customers).values({
+              id: resolvedCustomerId,
+              name: d.customer.name,
+              phone: d.customer.phone,
+              address: d.customer.address,
+              gstin: d.customer.gstin,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+        }
+
+        // 2. Atomic Invoice Sequence Number (or preserve offline-printed clientInvoiceNo!)
+        if (d.clientInvoiceNo) {
+          finalInvoiceNo = d.clientInvoiceNo;
+        } else {
+          const currentSettings = await tx
+            .select()
+            .from(schema.shopSettings)
+            .where(eq(schema.shopSettings.id, 1))
+            .limit(1);
+          const seq = currentSettings[0]!.nextInvoiceSeq;
+          finalInvoiceNo = `${currentSettings[0]!.invoicePrefix}${String(seq).padStart(4, '0')}`;
+          await tx
+            .update(schema.shopSettings)
+            .set({ nextInvoiceSeq: seq + 1, updatedAt: now })
+            .where(eq(schema.shopSettings.id, 1));
+        }
+
+        // 3. Validate & lock inventory stock atomically (Double-sell IMEI protection!)
+        let firstSoldMobileUnitId: string | null = null;
+        const costSnapshots: number[] = [];
+
+        for (let i = 0; i < d.items.length; i++) {
+          const item = d.items[i]!;
+          let costSnap = 0;
+
+          if (item.itemKind === 'MOBILE' && item.inventoryUnitId) {
+            const uRows = await tx
+              .select()
+              .from(schema.inventoryUnits)
+              .where(eq(schema.inventoryUnits.id, item.inventoryUnitId))
+              .limit(1);
+            const u = uRows[0];
+            if (!u) throw new Error('NOT_FOUND:Mobile unit not found');
+            if (u.status !== 'IN_STOCK') {
+              throw new Error(`CONFLICT:IMEI ${u.imei1} is already ${u.status}`);
+            }
+            const res = await tx
+              .update(schema.inventoryUnits)
+              .set({ status: 'SOLD', updatedAt: now })
+              .where(and(eq(schema.inventoryUnits.id, u.id), eq(schema.inventoryUnits.status, 'IN_STOCK')));
+            if (res.rowsAffected === 0) {
+              throw new Error(`CONFLICT:IMEI ${u.imei1} was sold concurrently`);
+            }
+            costSnap = u.purchasePricePaise;
+            if (!firstSoldMobileUnitId) firstSoldMobileUnitId = u.id;
+          } else if (item.itemKind === 'ACCESSORY' && item.accessoryId) {
+            const aRows = await tx
+              .select()
+              .from(schema.inventoryAccessories)
+              .where(eq(schema.inventoryAccessories.id, item.accessoryId))
+              .limit(1);
+            const a = aRows[0];
+            if (!a) throw new Error('NOT_FOUND:Accessory not found');
+            if (a.stockQty < item.qty) {
+              throw new Error(`CONFLICT:Insufficient stock for ${a.name} (available: ${a.stockQty})`);
+            }
+            await tx
+              .update(schema.inventoryAccessories)
+              .set({ stockQty: a.stockQty - item.qty, updatedAt: now })
+              .where(eq(schema.inventoryAccessories.id, a.id));
+            costSnap = a.purchasePricePaise * item.qty;
+          } else if (item.itemKind === 'EXCHANGE_CREDIT' && item.meta?.imei1) {
+            // Automatically add exchanged old phone into Second-Hand Inventory!
+            const exImei = item.meta.imei1.replace(/\D/g, '');
+            if (exImei.length === 15) {
+              const dupEx = await tx
+                .select({ id: schema.inventoryUnits.id })
+                .from(schema.inventoryUnits)
+                .where(eq(schema.inventoryUnits.imei1, exImei))
+                .limit(1);
+              if (dupEx.length === 0) {
+                await tx.insert(schema.inventoryUnits).values({
+                  id: newId(),
+                  unitType: 'EXCHANGE',
+                  brand: item.meta.brand || 'Used',
+                  model: item.meta.model || item.description,
+                  color: item.meta.color || '',
+                  ramStorage: item.meta.ramStorage || '',
+                  imei1: exImei,
+                  imei2: item.meta.imei2 || '',
+                  serialNo: '',
+                  hsnCode: '8517',
+                  supplierName: `Exchange: ${d.customer.name}`,
+                  supplierInvoiceNo: finalInvoiceNo,
+                  purchasePricePaise: Math.abs(item.unitRatePaise),
+                  sellingPricePaise: Math.round(Math.abs(item.unitRatePaise) * 1.15),
+                  warrantyMonths: 0,
+                  conditionNotes: 'Received via Customer Exchange',
+                  buybackCustomerId: resolvedCustomerId,
+                  buybackIdProofKey: item.meta.exchangeSellerIdProofKey ?? null,
+                  status: 'IN_STOCK',
+                  mdmEligible: 0,
+                  mdmDeviceId: null,
+                  createdAt: now,
+                  updatedAt: now,
+                });
+              }
+            }
+          }
+          costSnapshots.push(costSnap);
+        }
+
+        // 4. Insert Invoice Header
+        await tx.insert(schema.invoices).values({
+          id: invoiceId,
+          invoiceNo: finalInvoiceNo,
+          invoiceType: d.invoiceType,
+          customerId: resolvedCustomerId,
+          createdBy: user.id,
+          deviceOrigin: d.deviceOrigin,
+          isGstInvoice: d.isGstInvoice ? 1 : 0,
+          gstMode: d.gstMode,
+          placeOfSupply: d.placeOfSupply || settings.stateCode,
+          billTheme: d.billTheme,
+          paperSize: d.paperSize,
+          signMode: d.signMode,
+          qrMode: d.qrMode,
+          primaryColor: d.primaryColor || settings.primaryColor,
+          subtotalPaise: calc.subtotalPaise,
+          exchangeCreditPaise: calc.exchangeCreditPaise,
+          discountPaise: calc.discountPaise,
+          taxableTotalPaise: calc.taxableTotalPaise,
+          cgstPaise: calc.cgstTotalPaise,
+          sgstPaise: calc.sgstTotalPaise,
+          igstPaise: calc.igstTotalPaise,
+          grandTotalPaise: calc.grandTotalPaise,
+          paidTotalPaise: calc.paidTotalPaise,
+          balanceDuePaise: calc.balanceDuePaise,
+          udharDueDate: d.udharDueDate,
+          paymentStatus: calc.paymentStatus,
+          publicShareToken,
+          notes: d.notes,
+          billedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        // 5. Insert Invoice Line Items
+        for (let i = 0; i < d.items.length; i++) {
+          const rawItem = d.items[i]!;
+          const computed = calc.lines[i]!;
+          await tx.insert(schema.invoiceItems).values({
+            id: newId(),
+            invoiceId,
+            itemKind: computed.itemKind,
+            inventoryUnitId: rawItem.inventoryUnitId ?? null,
+            accessoryId: rawItem.accessoryId ?? null,
+            description: rawItem.description,
+            metaJson: JSON.stringify(rawItem.meta ?? {}),
+            hsnCode: computed.hsnCode,
+            qty: computed.qty,
+            unitRatePaise: computed.unitRatePaise,
+            costSnapshotPaise: costSnapshots[i] ?? 0,
+            gstRatePercent: computed.gstRatePercent,
+            taxablePaise: computed.taxablePaise,
+            cgstPaise: computed.cgstPaise,
+            sgstPaise: computed.sgstPaise,
+            igstPaise: computed.igstPaise,
+            lineTotalPaise: computed.lineTotalPaise,
+          });
+        }
+
+        // 6. Append Payment Splits
+        for (const p of d.payments) {
+          await tx.insert(schema.payments).values({
+            id: newId(),
+            invoiceId,
+            customerId: resolvedCustomerId,
+            method: p.method,
+            amountPaise: p.amountPaise,
+            referenceNo: p.referenceNo,
+            financeProvider: p.financeProvider,
+            receivedBy: user.id,
+            paidAt: now,
+            notes: '',
+          });
+        }
+
+        // 7. Create Shop EMI Installment Schedule (MDM-Ready!) if balanceDue > 0 & emiPlan set
+        if (calc.balanceDuePaise > 0 && d.emiPlan) {
+          const emiPlanId = newId();
+          await tx.insert(schema.emiPlans).values({
+            id: emiPlanId,
+            invoiceId,
+            customerId: resolvedCustomerId,
+            inventoryUnitId: firstSoldMobileUnitId,
+            principalPaise: calc.balanceDuePaise,
+            installmentCount: d.emiPlan.installmentCount,
+            frequency: d.emiPlan.frequency,
+            status: 'ACTIVE',
+            mdmEnrolled: 0,
+            lockStage: 'NONE',
+            createdAt: now,
+          });
+
+          const baseInst = Math.floor(calc.balanceDuePaise / d.emiPlan.installmentCount);
+          const rem = calc.balanceDuePaise - baseInst * d.emiPlan.installmentCount;
+          for (let n = 0; n < d.emiPlan.installmentCount; n++) {
+            await tx.insert(schema.emiInstallments).values({
+              id: newId(),
+              emiPlanId,
+              installmentNo: n + 1,
+              dueDate: addMonthsOrDays(d.emiPlan.firstDueDate, n, d.emiPlan.frequency),
+              amountDuePaise: n === d.emiPlan.installmentCount - 1 ? baseInst + rem : baseInst,
+              amountPaidPaise: 0,
+              status: 'PENDING',
+            });
+          }
+        }
+
+        // 8. Remote Print Queue Entry (Owner Phone -> Shop PC!)
+        if (d.sendToShopPrintQueue) {
+          createdPrintJobId = newId();
+          await tx.insert(schema.printQueue).values({
+            id: createdPrintJobId,
+            invoiceId,
+            requestedBy: user.id,
+            paperSize: d.paperSize,
+            copies: 1,
+            status: 'PENDING',
+            createdAt: now,
+          });
+        }
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invoice creation failed';
+      if (msg.startsWith('CONFLICT:')) return c.json({ error: msg.slice(9) }, 409);
+      if (msg.startsWith('NOT_FOUND:')) return c.json({ error: msg.slice(10) }, 404);
+      throw err;
+    }
+
+    await writeAudit(user.id, 'INVOICE_CREATE', 'invoice', invoiceId, {
+      invoiceNo: finalInvoiceNo,
+      grandTotalPaise: calc.grandTotalPaise,
+      balanceDuePaise: calc.balanceDuePaise,
+    });
+
+    if (createdPrintJobId) {
+      await realtime.publishPrintEvent({
+        type: 'print_job.created',
+        jobId: createdPrintJobId,
+        invoiceId,
+        invoiceNo: finalInvoiceNo,
+        customerName: d.customer.name,
+        grandTotalPaise: calc.grandTotalPaise,
+        paperSize: d.paperSize,
+        requestedByName: user.name,
+        createdAt: now,
+      });
+    }
+
+    return c.json(
+      {
+        invoice: {
+          id: invoiceId,
+          invoiceNo: finalInvoiceNo,
+          publicShareToken,
+          grandTotalPaise: calc.grandTotalPaise,
+          paidTotalPaise: calc.paidTotalPaise,
+          balanceDuePaise: calc.balanceDuePaise,
+          paymentStatus: calc.paymentStatus,
+          printJobId: createdPrintJobId,
+        },
+      },
+      201,
+    );
+  });
+
+  // Void Invoice (OWNER ONLY — restores stock & logs immutable audit!)
+  app.post('/api/invoices/:id/void', requireAuth, requireOwner, async (c) => {
+    const id = c.req.param('id') ?? '';
+    if (!id) return c.json({ error: 'Invalid ID' }, 400);
+    const invRows = await db.select().from(schema.invoices).where(eq(schema.invoices.id, id)).limit(1);
+    const inv = invRows[0];
+    if (!inv) return c.json({ error: 'Invoice not found' }, 404);
+    if (inv.paymentStatus === 'VOID') return c.json({ error: 'Invoice is already voided' }, 409);
+
+    const now = new Date().toISOString();
+    await db.transaction(async (tx) => {
+      const items = await tx.select().from(schema.invoiceItems).where(eq(schema.invoiceItems.invoiceId, id));
+      for (const it of items) {
+        if (it.itemKind === 'MOBILE' && it.inventoryUnitId) {
+          await tx
+            .update(schema.inventoryUnits)
+            .set({ status: 'IN_STOCK', updatedAt: now })
+            .where(eq(schema.inventoryUnits.id, it.inventoryUnitId));
+        } else if (it.itemKind === 'ACCESSORY' && it.accessoryId) {
+          await tx
+            .update(schema.inventoryAccessories)
+            .set({ stockQty: sql`${schema.inventoryAccessories.stockQty} + ${it.qty}`, updatedAt: now })
+            .where(eq(schema.inventoryAccessories.id, it.accessoryId));
+        }
+      }
+      await tx
+        .update(schema.invoices)
+        .set({ paymentStatus: 'VOID', balanceDuePaise: 0, updatedAt: now })
+        .where(eq(schema.invoices.id, id));
+    });
+
+    await writeAudit(c.get('user').id, 'INVOICE_VOID', 'invoice', id, { invoiceNo: inv.invoiceNo });
+    return c.json({ ok: true });
+  });
+
+  // =========================================================================
+  // PUBLIC CUSTOMER WHATSAPP BILL LINK (ANTI-IDOR, STRICT SANITIZED PROJECTION)
+  // =========================================================================
+  app.get('/api/public/bill/:token', async (c) => {
+    const token = c.req.param('token') ?? '';
+    if (!verifyPublicBillTokenFormat(token)) {
+      return c.json({ error: 'Invoice link invalid or expired' }, 404);
+    }
+
+    const invRows = await db
+      .select()
+      .from(schema.invoices)
+      .where(eq(schema.invoices.publicShareToken, token))
+      .limit(1);
+    const inv = invRows[0];
+    if (!inv || inv.paymentStatus === 'VOID') {
+      return c.json({ error: 'Invoice not found' }, 404);
+    }
+
+    const [custRows, itemRows, payRows, settingsRows] = await Promise.all([
+      db
+        .select({ name: schema.customers.name, phone: schema.customers.phone, address: schema.customers.address, gstin: schema.customers.gstin })
+        .from(schema.customers)
+        .where(eq(schema.customers.id, inv.customerId))
+        .limit(1),
+      db.select().from(schema.invoiceItems).where(eq(schema.invoiceItems.invoiceId, inv.id)),
+      db
+        .select({ method: schema.payments.method, amountPaise: schema.payments.amountPaise, paidAt: schema.payments.paidAt })
+        .from(schema.payments)
+        .where(eq(schema.payments.invoiceId, inv.id)),
+      db.select().from(schema.shopSettings).where(eq(schema.shopSettings.id, 1)).limit(1),
+    ]);
+
+    const s = settingsRows[0];
+    // STRICT BUYER-SAFE DTO: Zero costSnapshotPaise, zero internal user IDs, zero staff notes!
+    return c.json({
+      invoice: {
+        invoiceNo: inv.invoiceNo,
+        invoiceType: inv.invoiceType,
+        billedAt: inv.billedAt,
+        isGstInvoice: Boolean(inv.isGstInvoice),
+        gstMode: inv.gstMode,
+        placeOfSupply: inv.placeOfSupply,
+        billTheme: inv.billTheme,
+        paperSize: inv.paperSize,
+        signMode: inv.signMode,
+        qrMode: inv.qrMode,
+        primaryColor: inv.primaryColor,
+        subtotalPaise: inv.subtotalPaise,
+        exchangeCreditPaise: inv.exchangeCreditPaise,
+        discountPaise: inv.discountPaise,
+        taxableTotalPaise: inv.taxableTotalPaise,
+        cgstPaise: inv.cgstPaise,
+        sgstPaise: inv.sgstPaise,
+        igstPaise: inv.igstPaise,
+        grandTotalPaise: inv.grandTotalPaise,
+        paidTotalPaise: inv.paidTotalPaise,
+        balanceDuePaise: inv.balanceDuePaise,
+        udharDueDate: inv.udharDueDate,
+        paymentStatus: inv.paymentStatus,
+      },
+      customer: custRows[0] ?? null,
+      items: itemRows.map((it) => ({
+        itemKind: it.itemKind,
+        description: it.description,
+        hsnCode: it.hsnCode,
+        qty: it.qty,
+        unitRatePaise: it.unitRatePaise,
+        gstRatePercent: it.gstRatePercent,
+        taxablePaise: it.taxablePaise,
+        cgstPaise: it.cgstPaise,
+        sgstPaise: it.sgstPaise,
+        igstPaise: it.igstPaise,
+        lineTotalPaise: it.lineTotalPaise,
+        meta: JSON.parse(it.metaJson || '{}'),
+      })),
+      payments: payRows,
+      shop: s
+        ? {
+            shopName: s.shopName,
+            tagline: s.tagline,
+            proprietorName: s.proprietorName,
+            address: s.address,
+            phone: s.phone,
+            gstin: s.gstin,
+            stateCode: s.stateCode,
+            upiId: s.upiId,
+            declarationText: s.declarationText,
+            logoUrl: buildSignedMediaUrl(s.logoMediaKey, 'PUBLIC'),
+            signatureUrl: inv.signMode === 'DIGITAL' ? buildSignedMediaUrl(s.signatureMediaKey, 'OWNER') : null,
+          }
+        : null,
+    });
+  });
+
+  // =========================================================================
+  // CUSTOMERS, UDHAR KHATA LEDGER & PARTIAL REPAYMENTS
+  // =========================================================================
+  app.get('/api/customers', requireAuth, async (c) => {
+    const custs = await db.select().from(schema.customers).orderBy(desc(schema.customers.updatedAt));
+    const allInvs = await db.select().from(schema.invoices);
+
+    const balanceMap = new Map<string, { totalBilled: number; totalDue: number; nextDueDate: string }>();
+    for (const inv of allInvs) {
+      if (inv.paymentStatus === 'VOID') continue;
+      const cur = balanceMap.get(inv.customerId) ?? { totalBilled: 0, totalDue: 0, nextDueDate: '' };
+      cur.totalBilled += inv.grandTotalPaise;
+      cur.totalDue += inv.balanceDuePaise;
+      if (inv.balanceDuePaise > 0 && inv.udharDueDate && (!cur.nextDueDate || inv.udharDueDate < cur.nextDueDate)) {
+        cur.nextDueDate = inv.udharDueDate;
+      }
+      balanceMap.set(inv.customerId, cur);
+    }
+
+    return c.json({
+      customers: custs.map((cu) => {
+        const stats = balanceMap.get(cu.id) ?? { totalBilled: 0, totalDue: 0, nextDueDate: '' };
+        return {
+          id: cu.id,
+          name: cu.name,
+          phone: cu.phone,
+          address: cu.address,
+          gstin: cu.gstin,
+          totalBilledPaise: stats.totalBilled,
+          totalDuePaise: stats.totalDue,
+          nextDueDate: stats.nextDueDate,
+        };
+      }),
+    });
+  });
+
+  app.get('/api/customers/:id/ledger', requireAuth, async (c) => {
+    const customerId = c.req.param('id') ?? '';
+    if (!customerId) return c.json({ error: 'Invalid customer ID' }, 400);
+    const cust = (await db.select().from(schema.customers).where(eq(schema.customers.id, customerId)).limit(1))[0];
+    if (!cust) return c.json({ error: 'Customer not found' }, 404);
+
+    const [invs, pays, emis, repairs] = await Promise.all([
+      db.select().from(schema.invoices).where(eq(schema.invoices.customerId, customerId)).orderBy(desc(schema.invoices.billedAt)),
+      db.select().from(schema.payments).where(eq(schema.payments.customerId, customerId)).orderBy(desc(schema.payments.paidAt)),
+      db.select().from(schema.emiPlans).where(eq(schema.emiPlans.customerId, customerId)),
+      db.select().from(schema.repairJobs).where(eq(schema.repairJobs.customerId, customerId)).orderBy(desc(schema.repairJobs.createdAt)),
+    ]);
+
+    const emiWithInstallments = await Promise.all(
+      emis.map(async (plan) => ({
+        ...plan,
+        installments: await db
+          .select()
+          .from(schema.emiInstallments)
+          .where(eq(schema.emiInstallments.emiPlanId, plan.id)),
+      })),
+    );
+
+    const totalDuePaise = invs.filter((i) => i.paymentStatus !== 'VOID').reduce((s, i) => s + i.balanceDuePaise, 0);
+
+    return c.json({
+      customer: { id: cust.id, name: cust.name, phone: cust.phone, address: cust.address, gstin: cust.gstin },
+      totalDuePaise,
+      invoices: invs,
+      payments: pays,
+      emiPlans: emiWithInstallments,
+      repairs,
+    });
+  });
+
+  app.post('/api/payments', requireAuth, async (c) => {
+    const user = c.get('user');
+    const body = await c.req.json().catch(() => null);
+    const parsed = RecordPaymentSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const now = new Date().toISOString();
+    const payId = newId();
+
+    let updatedBalance = 0;
+
+    try {
+      await db.transaction(async (tx) => {
+        if (d.invoiceId) {
+          const inv = (await tx.select().from(schema.invoices).where(eq(schema.invoices.id, d.invoiceId)).limit(1))[0];
+          if (!inv) throw new Error('NOT_FOUND:Invoice not found');
+          if (inv.paymentStatus === 'VOID') throw new Error('CONFLICT:Cannot record payment on voided invoice');
+          if (d.amountPaise > inv.balanceDuePaise) {
+            throw new Error('CONFLICT:Payment exceeds pending balance on this invoice');
+          }
+          const nextPaid = inv.paidTotalPaise + d.amountPaise;
+          updatedBalance = inv.balanceDuePaise - d.amountPaise;
+          const nextStatus = updatedBalance === 0 ? 'PAID' : 'PARTIAL';
+
+          await tx
+            .update(schema.invoices)
+            .set({ paidTotalPaise: nextPaid, balanceDuePaise: updatedBalance, paymentStatus: nextStatus, updatedAt: now })
+            .where(eq(schema.invoices.id, inv.id));
+        }
+
+        if (d.emiInstallmentId) {
+          const inst = (
+            await tx.select().from(schema.emiInstallments).where(eq(schema.emiInstallments.id, d.emiInstallmentId)).limit(1)
+          )[0];
+          if (inst) {
+            const nextInstPaid = Math.min(inst.amountDuePaise, inst.amountPaidPaise + d.amountPaise);
+            const instStatus = nextInstPaid >= inst.amountDuePaise ? 'PAID' : 'PARTIAL';
+            await tx
+              .update(schema.emiInstallments)
+              .set({ amountPaidPaise: nextInstPaid, status: instStatus, paidAt: instStatus === 'PAID' ? now : null })
+              .where(eq(schema.emiInstallments.id, inst.id));
+          }
+        }
+
+        await tx.insert(schema.payments).values({
+          id: payId,
+          invoiceId: d.invoiceId ?? null,
+          customerId: d.customerId,
+          emiInstallmentId: d.emiInstallmentId ?? null,
+          method: d.method,
+          amountPaise: d.amountPaise,
+          referenceNo: d.referenceNo,
+          financeProvider: '',
+          receivedBy: user.id,
+          paidAt: now,
+          notes: d.notes,
+        });
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Payment failed';
+      if (msg.startsWith('CONFLICT:')) return c.json({ error: msg.slice(9) }, 409);
+      if (msg.startsWith('NOT_FOUND:')) return c.json({ error: msg.slice(10) }, 404);
+      throw err;
+    }
+
+    await writeAudit(user.id, 'PAYMENT_RECORD', 'payment', payId, {
+      customerId: d.customerId,
+      invoiceId: d.invoiceId,
+      amountPaise: d.amountPaise,
+      method: d.method,
+    });
+
+    return c.json({ payment: { id: payId, amountPaise: d.amountPaise, remainingInvoiceBalancePaise: updatedBalance } }, 201);
+  });
+
+  // =========================================================================
+  // MOBILE REPAIRING JOB CARDS
+  // =========================================================================
+  app.get('/api/repairs', requireAuth, async (c) => {
+    const rows = await db
+      .select({
+        job: schema.repairJobs,
+        customerName: schema.customers.name,
+        customerPhone: schema.customers.phone,
+      })
+      .from(schema.repairJobs)
+      .innerJoin(schema.customers, eq(schema.repairJobs.customerId, schema.customers.id))
+      .orderBy(desc(schema.repairJobs.createdAt));
+
+    return c.json({
+      repairs: rows.map((r) => ({
+        ...r.job,
+        checklist: JSON.parse(r.job.checklistJson || '{}'),
+        intakePhotoKeys: JSON.parse(r.job.intakePhotosJson || '[]'),
+        customerName: r.customerName,
+        customerPhone: r.customerPhone,
+      })),
+    });
+  });
+
+  app.post('/api/repairs', requireAuth, async (c) => {
+    const user = c.get('user');
+    const body = await c.req.json().catch(() => null);
+    const parsed = CreateRepairJobSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const now = new Date().toISOString();
+
+    let customerId = '';
+    const existing = await db.select().from(schema.customers).where(eq(schema.customers.phone, d.customerPhone)).limit(1);
+    if (existing[0]) {
+      customerId = existing[0].id;
+    } else {
+      customerId = newId();
+      await db.insert(schema.customers).values({
+        id: customerId,
+        name: d.customerName,
+        phone: d.customerPhone,
+        address: d.customerAddress,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const totalJobs = (await db.select({ count: sql<number>`count(*)` }).from(schema.repairJobs))[0]?.count ?? 0;
+    const jobNo = `JOB-${new Date().getFullYear()}-${String(totalJobs + 1).padStart(4, '0')}`;
+    const id = newId();
+
+    await db.insert(schema.repairJobs).values({
+      id,
+      jobNo,
+      customerId,
+      deviceBrand: d.deviceBrand,
+      deviceModel: d.deviceModel,
+      imeiOrSerial: d.imeiOrSerial,
+      faultDescription: d.faultDescription,
+      checklistJson: JSON.stringify(d.checklist),
+      intakePhotosJson: JSON.stringify(d.intakePhotoKeys),
+      estimatedCostPaise: d.estimatedCostPaise,
+      advancePaidPaise: d.advancePaidPaise,
+      status: 'RECEIVED',
+      promisedDate: d.promisedDate,
+      notes: '',
+      createdBy: user.id,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await writeAudit(user.id, 'REPAIR_CREATE', 'repair_job', id, { jobNo });
+    return c.json({ repair: { id, jobNo, status: 'RECEIVED' } }, 201);
+  });
+
+  app.patch('/api/repairs/:id', requireAuth, async (c) => {
+    const id = c.req.param('id') ?? '';
+    if (!id) return c.json({ error: 'Invalid ID' }, 400);
+    const body = await c.req.json().catch(() => null);
+    const parsed = UpdateRepairStatusSchema.safeParse(body);
+    if (!parsed.success) return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+
+    const updates: Partial<typeof schema.repairJobs.$inferInsert> = {
+      status: parsed.data.status,
+      updatedAt: new Date().toISOString(),
+    };
+    if (parsed.data.estimatedCostPaise !== undefined) updates.estimatedCostPaise = parsed.data.estimatedCostPaise;
+    if (parsed.data.notes !== undefined) updates.notes = parsed.data.notes;
+
+    await db.update(schema.repairJobs).set(updates).where(eq(schema.repairJobs.id, id));
+    await writeAudit(c.get('user').id, 'REPAIR_UPDATE', 'repair_job', id, { status: parsed.data.status });
+    return c.json({ ok: true });
+  });
+
+  // =========================================================================
+  // LIVE REMOTE PRINT QUEUE (OWNER PHONE -> SHOP WINDOWS PC)
+  // =========================================================================
+  app.get('/api/print-queue', requireAuth, async (c) => {
+    const jobs = await db
+      .select({
+        id: schema.printQueue.id,
+        invoiceId: schema.printQueue.invoiceId,
+        paperSize: schema.printQueue.paperSize,
+        copies: schema.printQueue.copies,
+        status: schema.printQueue.status,
+        createdAt: schema.printQueue.createdAt,
+        printedAt: schema.printQueue.printedAt,
+        invoiceNo: schema.invoices.invoiceNo,
+        grandTotalPaise: schema.invoices.grandTotalPaise,
+        customerName: schema.customers.name,
+        requestedByName: schema.users.name,
+      })
+      .from(schema.printQueue)
+      .innerJoin(schema.invoices, eq(schema.printQueue.invoiceId, schema.invoices.id))
+      .innerJoin(schema.customers, eq(schema.invoices.customerId, schema.customers.id))
+      .innerJoin(schema.users, eq(schema.printQueue.requestedBy, schema.users.id))
+      .orderBy(desc(schema.printQueue.createdAt))
+      .limit(50);
+
+    return c.json({ jobs });
+  });
+
+  app.post('/api/print-queue/:id/mark-printed', requireAuth, async (c) => {
+    const id = c.req.param('id') ?? '';
+    if (!id) return c.json({ error: 'Invalid ID' }, 400);
+    const now = new Date().toISOString();
+    await db.update(schema.printQueue).set({ status: 'PRINTED', printedAt: now }).where(eq(schema.printQueue.id, id));
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/print-queue/stream', requireAuth, (c) => {
+    return streamSSE(c, async (stream) => {
+      const unsub = realtime.subscribe((evt) => {
+        void stream.writeSSE({ event: evt.type, data: JSON.stringify(evt) });
+      });
+      await stream.writeSSE({ event: 'connected', data: JSON.stringify({ ok: true }) });
+      stream.onAbort(() => {
+        unsub();
+      });
+      // Keep SSE connection alive with periodic heartbeat
+      while (!stream.closed) {
+        await stream.sleep(25000);
+        if (!stream.closed) {
+          await stream.writeSSE({ event: 'ping', data: '{}' });
+        }
+      }
+      unsub();
+    });
+  });
+
+  // =========================================================================
+  // DASHBOARD REPORTS, GSTR-1 EXPORT & AUDIT LOGS (PROFIT STRICTLY OWNER-ONLY!)
+  // =========================================================================
+  app.get('/api/reports/dashboard', requireAuth, async (c) => {
+    const role = c.get('user').role;
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+
+    const [allInvs, allPays, allUnits, allAccs, allRepairs, pendingPrints] = await Promise.all([
+      db.select().from(schema.invoices),
+      db.select().from(schema.payments),
+      db.select().from(schema.inventoryUnits),
+      db.select().from(schema.inventoryAccessories),
+      db.select().from(schema.repairJobs),
+      db.select({ count: sql<number>`count(*)` }).from(schema.printQueue).where(eq(schema.printQueue.status, 'PENDING')),
+    ]);
+
+    const activeInvs = allInvs.filter((i) => i.paymentStatus !== 'VOID');
+    const todayInvs = activeInvs.filter((i) => i.billedAt.startsWith(todayPrefix));
+    const todayPays = allPays.filter((p) => p.paidAt.startsWith(todayPrefix));
+
+    const todaySalesPaise = todayInvs.reduce((s, i) => s + i.grandTotalPaise, 0);
+    const todayCashPaise = todayPays.filter((p) => p.method === 'CASH').reduce((s, p) => s + p.amountPaise, 0);
+    const todayUpiPaise = todayPays.filter((p) => p.method === 'UPI').reduce((s, p) => s + p.amountPaise, 0);
+    const totalUdharOutstandingPaise = activeInvs.reduce((s, i) => s + i.balanceDuePaise, 0);
+
+    const inStockMobiles = allUnits.filter((u) => u.status === 'IN_STOCK').length;
+    const lowStockAccessories = allAccs.filter((a) => a.stockQty <= a.lowStockThreshold).length;
+    const openRepairs = allRepairs.filter((r) => !['DELIVERED', 'CANCELLED'].includes(r.status)).length;
+
+    const baseStats: Record<string, unknown> = {
+      todaySalesPaise,
+      todayInvoicesCount: todayInvs.length,
+      todayCashPaise,
+      todayUpiPaise,
+      totalUdharOutstandingPaise,
+      inStockMobiles,
+      lowStockAccessories,
+      openRepairs,
+      pendingRemotePrints: pendingPrints[0]?.count ?? 0,
+    };
+
+    // STRICT RBAC: Net Profit & Stock Cost Valuation ONLY computed & returned for OWNER!
+    if (role === 'OWNER') {
+      const items = await db.select().from(schema.invoiceItems);
+      const validInvIds = new Set(activeInvs.map((i) => i.id));
+      let totalRevenue = 0;
+      let totalCost = 0;
+      for (const it of items) {
+        if (!validInvIds.has(it.invoiceId) || it.itemKind === 'EXCHANGE_CREDIT') continue;
+        totalRevenue += it.lineTotalPaise;
+        totalCost += it.costSnapshotPaise;
+      }
+      const totalDiscounts = activeInvs.reduce((s, i) => s + i.discountPaise, 0);
+      const stockValuationPaise =
+        allUnits.filter((u) => u.status === 'IN_STOCK').reduce((s, u) => s + u.purchasePricePaise, 0) +
+        allAccs.reduce((s, a) => s + a.purchasePricePaise * a.stockQty, 0);
+
+      baseStats.ownerMetrics = {
+        totalNetProfitPaise: totalRevenue - totalCost - totalDiscounts,
+        stockCostValuationPaise: stockValuationPaise,
+      };
+    }
+
+    return c.json({ stats: baseStats });
+  });
+
+  app.get('/api/reports/gstr1', requireAuth, requireOwner, async (c) => {
+    const month = c.req.query('month') ?? new Date().toISOString().slice(0, 7); // YYYY-MM
+    const rows = await db
+      .select({
+        invoice: schema.invoices,
+        customerName: schema.customers.name,
+        customerGstin: schema.customers.gstin,
+      })
+      .from(schema.invoices)
+      .innerJoin(schema.customers, eq(schema.invoices.customerId, schema.customers.id))
+      .where(and(eq(schema.invoices.isGstInvoice, 1)))
+      .orderBy(desc(schema.invoices.billedAt));
+
+    const filtered = rows.filter((r) => r.invoice.paymentStatus !== 'VOID' && r.invoice.billedAt.startsWith(month));
+    return c.json({
+      month,
+      records: filtered.map((r) => ({
+        invoiceNo: r.invoice.invoiceNo,
+        date: r.invoice.billedAt.slice(0, 10),
+        customerName: r.customerName,
+        customerGstin: r.customerGstin || 'B2C',
+        placeOfSupply: r.invoice.placeOfSupply,
+        taxablePaise: r.invoice.taxableTotalPaise,
+        cgstPaise: r.invoice.cgstPaise,
+        sgstPaise: r.invoice.sgstPaise,
+        igstPaise: r.invoice.igstPaise,
+        grandTotalPaise: r.invoice.grandTotalPaise,
+      })),
+    });
+  });
+
+  app.get('/api/audit-logs', requireAuth, requireOwner, async (c) => {
+    const logs = await db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(100);
+    return c.json({ logs });
+  });
+
+  return app;
+}

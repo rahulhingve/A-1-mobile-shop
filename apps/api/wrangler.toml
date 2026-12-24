@@ -1,0 +1,19 @@
+name = "mobile-shop-pos-api"
+main = "src/worker.ts"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Configure all secrets via `wrangler secret put <NAME>` (NEVER commit secrets here!):
+#   TURSO_DATABASE_URL
+#   TURSO_AUTH_TOKEN
+#   SESSION_SECRET
+#   PUBLIC_BILL_SIGNING_SECRET
+#   MEDIA_SIGNING_SECRET
+#   CLOUDINARY_CLOUD_NAME
+#   CLOUDINARY_API_KEY
+#   CLOUDINARY_API_SECRET
+#   PUSHER_APP_ID
+#   PUSHER_KEY
+#   PUSHER_SECRET
+#   PUSHER_CLUSTER
+#   CORS_ORIGIN
