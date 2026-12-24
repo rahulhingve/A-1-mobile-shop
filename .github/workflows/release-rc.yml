@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0-rc.4)'
+        description: 'Release tag (e.g. v0.1.0-rc.5)'
         required: true
-        default: 'v0.1.0-rc.4'
+        default: 'v0.1.0-rc.5'
 
 permissions:
   contents: write
@@ -131,7 +131,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
+      - name: Configure Preinstalled Android SDK & Licenses
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
+          SDKMANAGER="${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+          "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
       - run: npm ci
       - name: Build Production Web Assets
         run: npm run build -w @pos/shared && npm run build -w @pos/web
@@ -143,18 +153,21 @@ jobs:
         working-directory: apps/mobile
         shell: bash
         run: |
+          TAG="${{ needs.security-and-channel-gate.outputs.tag_name }}"
+          APP_VER="${TAG#v}"
           npm init -y
           npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android
           npx cap sync android
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
-            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />|' "$MANIFEST"
+            sed -i 's|</manifest>|    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n</manifest>|' "$MANIFEST"
           fi
+          sed -i "s/versionName \"[^\"]*\"/versionName \"${APP_VER}\"/" android/app/build.gradle || true
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk "../../../mobile-shop-pos-android-${{ needs.security-and-channel-gate.outputs.tag_name }}.apk"
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "../../../mobile-shop-pos-android-${TAG}.apk"
       - name: Upload Android APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
