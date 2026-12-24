@@ -32,7 +32,7 @@ export const PublicBillPage: React.FC<{ token: string }> = ({ token }) => {
   }
 
   return (
-    <div className="min-h-screen bg-slate-100 px-3 py-6 print:bg-white print:p-0">
+    <div className="app-shell-print-reset min-h-screen bg-slate-100 px-3 py-6 print:bg-white print:p-0">
       <div className="no-print mx-auto mb-4 flex max-w-[210mm] items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
         <div>
           <div className="text-sm font-bold text-slate-900">{data.shop?.shopName} — Digital Invoice</div>

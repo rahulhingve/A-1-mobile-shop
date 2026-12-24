@@ -7,9 +7,11 @@ import { createMediaStorage } from './services/media.js';
 import { HybridRealtimePublisher } from './services/realtime.js';
 import { createApp } from './app.js';
 
-// Load local env file (gitignored) when running on Node locally
-config({ path: path.resolve(process.cwd(), '../../.env.local') });
-config({ path: path.resolve(process.cwd(), '.env.local') });
+// Load root .env and optional .env.local overrides (both gitignored)
+config({ path: path.resolve(process.cwd(), '../../.env') });
+config({ path: path.resolve(process.cwd(), '../../.env.local'), override: true });
+config({ path: path.resolve(process.cwd(), '.env') });
+config({ path: path.resolve(process.cwd(), '.env.local'), override: true });
 
 async function main() {
   const env = loadEnv(process.env);

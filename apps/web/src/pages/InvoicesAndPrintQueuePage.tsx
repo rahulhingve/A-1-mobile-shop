@@ -82,6 +82,20 @@ export const InvoicesAndPrintQueuePage: React.FC<Props> = ({
   }, [initialOpenInvoiceId, onClearInitialInvoice]);
 
   async function handlePrintNow() {
+    // Ensure @page size rule is flushed before opening print dialog
+    const styleId = 'pos-dynamic-page-size-style';
+    let styleEl = document.getElementById(styleId) as HTMLStyleElement | null;
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = styleId;
+      document.head.appendChild(styleEl);
+    }
+    const effectivePaper = previewTheme === 'compact-a5' ? 'A5' : previewPaper;
+    styleEl.textContent =
+      effectivePaper === 'A5'
+        ? '@page { size: A5 portrait; margin: 5mm; }'
+        : '@page { size: A4 portrait; margin: 6mm; }';
+
     window.print();
     if (activePrintJobId) {
       await apiFetch(`/api/print-queue/${activePrintJobId}/mark-printed`, { method: 'POST' }).catch(() => {});
@@ -118,7 +132,7 @@ export const InvoicesAndPrintQueuePage: React.FC<Props> = ({
   const pendingPrints = printJobs.filter((j) => j.status === 'PENDING').length;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 print:space-y-0">
       <div className="no-print flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold tracking-tight text-slate-950">Invoices &amp; Shop Print Queue</h2>
@@ -269,7 +283,11 @@ export const InvoicesAndPrintQueuePage: React.FC<Props> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <select
                 value={previewTheme}
-                onChange={(e) => setPreviewTheme(e.target.value as BillTheme)}
+                onChange={(e) => {
+                  const t = e.target.value as BillTheme;
+                  setPreviewTheme(t);
+                  if (t === 'compact-a5') setPreviewPaper('A5');
+                }}
                 className="rounded border border-slate-300 px-2 py-1 font-semibold"
               >
                 <option value="modern-blue">Modern Tech</option>
@@ -279,11 +297,15 @@ export const InvoicesAndPrintQueuePage: React.FC<Props> = ({
               </select>
               <select
                 value={previewPaper}
-                onChange={(e) => setPreviewPaper(e.target.value as PaperSize)}
-                className="rounded border border-slate-300 px-2 py-1"
+                onChange={(e) => {
+                  const p = e.target.value as PaperSize;
+                  setPreviewPaper(p);
+                  if (p === 'A4' && previewTheme === 'compact-a5') setPreviewTheme('modern-blue');
+                }}
+                className="rounded border border-slate-300 px-2 py-1 font-semibold"
               >
-                <option value="A4">A4</option>
-                <option value="A5">A5</option>
+                <option value="A4">A4 (210×297mm)</option>
+                <option value="A5">A5 (148×210mm)</option>
               </select>
               <select
                 value={previewSign}

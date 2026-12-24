@@ -1,15 +1,30 @@
 import { loadEnv } from './env.js';
-import { createDatabase, initDatabase } from './db/client.js';
+import { initDatabase } from './db/client.js';
+import { createWorkerDatabase } from './db/workerClient.js';
 import { createMediaStorage } from './services/media.js';
 import { HybridRealtimePublisher } from './services/realtime.js';
 import { createApp } from './app.js';
 
 let initialized = false;
 
+interface WorkerBindings extends Record<string, unknown> {
+  ASSETS?: { fetch: (req: Request) => Promise<Response> };
+}
+
 export default {
-  async fetch(request: Request, rawEnv: Record<string, string | undefined>): Promise<Response> {
-    const env = loadEnv({ ...rawEnv, NODE_ENV: rawEnv.NODE_ENV || 'production' });
-    const { client, db } = createDatabase(env.TURSO_DATABASE_URL, env.TURSO_AUTH_TOKEN);
+  async fetch(request: Request, rawEnv: WorkerBindings): Promise<Response> {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith('/api/') && rawEnv.ASSETS) {
+      return rawEnv.ASSETS.fetch(request);
+    }
+
+    const stringEnv: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(rawEnv)) {
+      if (typeof v === 'string') stringEnv[k] = v;
+    }
+
+    const env = loadEnv({ ...stringEnv, NODE_ENV: stringEnv.NODE_ENV || 'production' });
+    const { client, db } = createWorkerDatabase(env.TURSO_DATABASE_URL, env.TURSO_AUTH_TOKEN);
     if (!initialized) {
       await initDatabase(client);
       initialized = true;

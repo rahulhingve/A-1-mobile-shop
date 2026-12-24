@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0-rc.1)'
+        description: 'Release tag (e.g. v0.1.0-rc.3)'
         required: true
-        default: 'v0.1.0-rc.1'
+        default: 'v0.1.0-rc.3'
 
 permissions:
   contents: write
@@ -39,7 +39,6 @@ jobs:
             echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
             echo "Release Channel: RELEASE CANDIDATE (${TAG})"
           else
-            # Enforce that stable tags ONLY come from main branch!
             git fetch origin main --depth=1 || true
             if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main 2>/dev/null; then
               echo "ERROR: Stable tags (${TAG}) may only be released from the main branch. Use -rc.N for prereleases."
@@ -92,3 +91,47 @@ jobs:
           releaseBody: 'Automated Release Build (Windows WebView2 Installer + Android APK). Verified by Gitleaks, TypeScript strict, RBAC Security & Zero-Leak Tests.'
           releaseDraft: false
           prerelease: ${{ needs.security-and-channel-gate.outputs.is_prerelease == 'true' }}
+
+  build-android:
+    name: Build Android APK (Capacitor 7)
+    needs: [security-and-channel-gate, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - run: npm ci
+      - run: npm run build -w @pos/shared && npm run build -w @pos/web
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
+          VITE_PUSHER_KEY: ${{ vars.VITE_PUSHER_KEY || '' }}
+          VITE_PUSHER_CLUSTER: ${{ vars.VITE_PUSHER_CLUSTER || 'ap2' }}
+      - name: Package Android Project with Capacitor 7 & Camera Permissions
+        working-directory: apps/mobile
+        shell: bash
+        run: |
+          npm init -y
+          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npx cap add android
+          npx cap sync android
+          # Inject CAMERA permission for live box barcode & QR scanning
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
+            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />|' "$MANIFEST"
+          fi
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk "../../../mobile-shop-pos-${{ needs.security-and-channel-gate.outputs.tag_name }}.apk"
+      - name: Attach Android APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ needs.security-and-channel-gate.outputs.tag_name }}" "mobile-shop-pos-${{ needs.security-and-channel-gate.outputs.tag_name }}.apk" --clobber

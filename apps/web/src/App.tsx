@@ -120,36 +120,82 @@ const AuthenticatedPosApp: React.FC = () => {
     void loadShopSession();
   }, [loadShopSession]);
 
-  // Live SSE Listener for Remote Print Queue (Owner phone -> Shop Windows PC!)
+  // Live Realtime Listener (Pusher Channels in Cloud Production -> Local SSE fallback in Dev)
   useEffect(() => {
     if (!user) return;
+    const pusherKey = (import.meta.env.VITE_PUSHER_KEY as string | undefined)?.trim();
+    const pusherCluster = (import.meta.env.VITE_PUSHER_CLUSTER as string | undefined)?.trim() || 'ap2';
+
+    const onPrintEvent = (data: { invoiceNo: string; customerName: string; invoiceId: string }) => {
+      setLivePrintAlert(data);
+    };
+    const onScanEvent = (data: {
+      imeis: string[];
+      serialNo: string | null;
+      rawCode: string;
+      target: 'INVENTORY' | 'BILLING';
+      scannedByName: string;
+    }) => {
+      setRelayedScan({ ...data, seq: Date.now() });
+      setTab(data.target === 'INVENTORY' ? 'inventory' : 'billing');
+    };
+
+    if (pusherKey) {
+      let cleanupPusher: (() => void) | null = null;
+      void import('pusher-js')
+        .then(({ default: Pusher }) => {
+          const client = new Pusher(pusherKey, { cluster: pusherCluster, forceTLS: true });
+          const ch = client.subscribe('shop-print-queue');
+          ch.bind('print_job.created', (raw: string | Record<string, unknown>) => {
+            try {
+              const d = typeof raw === 'string' ? JSON.parse(raw) : raw;
+              onPrintEvent(d as { invoiceNo: string; customerName: string; invoiceId: string });
+            } catch {
+              // Ignore malformed payload
+            }
+          });
+          ch.bind('scan.imei', (raw: string | Record<string, unknown>) => {
+            try {
+              const d = typeof raw === 'string' ? JSON.parse(raw) : raw;
+              onScanEvent(
+                d as {
+                  imeis: string[];
+                  serialNo: string | null;
+                  rawCode: string;
+                  target: 'INVENTORY' | 'BILLING';
+                  scannedByName: string;
+                },
+              );
+            } catch {
+              // Ignore malformed payload
+            }
+          });
+          cleanupPusher = () => {
+            ch.unbind_all();
+            client.unsubscribe('shop-print-queue');
+            client.disconnect();
+          };
+        })
+        .catch(() => {});
+      return () => {
+        cleanupPusher?.();
+      };
+    }
+
     let es: EventSource | null = null;
     try {
       const apiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '';
       es = new EventSource(`${apiBase}/api/print-queue/stream`, { withCredentials: true });
       es.addEventListener('print_job.created', (ev) => {
         try {
-          const data = JSON.parse((ev as MessageEvent).data) as {
-            invoiceNo: string;
-            customerName: string;
-            invoiceId: string;
-          };
-          setLivePrintAlert(data);
+          onPrintEvent(JSON.parse((ev as MessageEvent).data));
         } catch {
           // Ignore malformed event
         }
       });
       es.addEventListener('scan.imei', (ev) => {
         try {
-          const data = JSON.parse((ev as MessageEvent).data) as {
-            imeis: string[];
-            serialNo: string | null;
-            rawCode: string;
-            target: 'INVENTORY' | 'BILLING';
-            scannedByName: string;
-          };
-          setRelayedScan({ ...data, seq: Date.now() });
-          setTab(data.target === 'INVENTORY' ? 'inventory' : 'billing');
+          onScanEvent(JSON.parse((ev as MessageEvent).data));
         } catch {
           // Ignore malformed event
         }
@@ -207,7 +253,7 @@ const AuthenticatedPosApp: React.FC = () => {
   ];
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900">
+    <div className="app-shell-print-reset flex min-h-screen bg-slate-50 text-slate-900">
       {/* Precision Slim Left Rail (Desktop) */}
       <aside className="no-print hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex">
         <div className="flex items-center gap-2.5 border-b border-slate-200 px-4 py-4">
@@ -266,7 +312,7 @@ const AuthenticatedPosApp: React.FC = () => {
       </aside>
 
       {/* Main Workspace */}
-      <div className="flex min-w-0 flex-1 flex-col pb-16 lg:pb-0">
+      <div className="app-shell-print-reset flex min-w-0 flex-1 flex-col pb-16 lg:pb-0">
         {/* Mobile Top Bar */}
         <header className="no-print flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3 lg:hidden">
           <div className="flex items-center gap-2">
@@ -317,7 +363,7 @@ const AuthenticatedPosApp: React.FC = () => {
           </div>
         )}
 
-        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">
+        <main className="app-main-print-reset mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">
           {tab === 'dashboard' && <DashboardPage user={user} onNavigate={setTab} />}
           {tab === 'billing' && (
             <BillingPosPage

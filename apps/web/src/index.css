@@ -44,28 +44,80 @@ html, body {
   border: 1px solid var(--brand-border);
 }
 
-/* Precision Print Stylesheet — strips all POS UI chrome and renders clean A4 / A5 invoice */
+/* ============================================================================
+   EXACT A4 & A5 PRINT SHEET PROPORTIONS (Natural Balanced Fit — No Forced Stretch!)
+   ============================================================================ */
+.invoice-sheet-a4 {
+  width: 196mm;
+  max-width: 100%;
+  height: auto;
+}
+
+.invoice-sheet-a5 {
+  width: 138mm;
+  max-width: 100%;
+  height: auto;
+}
+
+/* Precision Print Stylesheet — strips all POS shell padding/chrome so A4 & A5 fit cleanly */
 @media print {
-  @page {
-    margin: 6mm;
-  }
-  body {
+  html,
+  body,
+  #root {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    height: auto !important;
     background: #ffffff !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
+
   .no-print {
     display: none !important;
   }
+
+  .app-shell-print-reset,
+  .app-main-print-reset {
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: none !important;
+    width: 100% !important;
+    min-height: 0 !important;
+    background: #ffffff !important;
+  }
+
   .print-only-container {
     position: static !important;
     inset: auto !important;
+    overflow: visible !important;
     box-shadow: none !important;
     margin: 0 !important;
     padding: 0 !important;
     max-width: none !important;
     width: 100% !important;
-    border: none !important;
     background: #ffffff !important;
+    backdrop-filter: none !important;
+  }
+
+  .invoice-sheet-a4 {
+    width: 100% !important;
+    max-width: 198mm !important;
+    height: auto !important;
+    margin: 0 auto !important;
+    box-shadow: none !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .invoice-sheet-a5 {
+    width: 100% !important;
+    max-width: 138mm !important;
+    height: auto !important;
+    margin: 0 auto !important;
+    box-shadow: none !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 }
