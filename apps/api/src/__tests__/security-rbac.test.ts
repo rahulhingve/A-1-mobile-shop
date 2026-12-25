@@ -52,6 +52,43 @@ describe('API Cyber-Security, RBAC Isolation, Performance & End-to-End Business 
       waitUntil: (p) => {
         backgroundTasks.push(p);
       },
+      fetchReleases: async () => [
+        {
+          tag_name: 'v0.1.0-rc.8',
+          draft: false,
+          prerelease: true,
+          published_at: '2026-12-25T06:00:00Z',
+          body: 'RC8 improvements',
+          html_url: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/tag/v0.1.0-rc.8',
+          assets: [
+            {
+              name: 'mobile-shop-pos-android-v0.1.0-rc.8.apk',
+              browser_download_url: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/download/v0.1.0-rc.8/mobile-shop-pos-android-v0.1.0-rc.8.apk',
+              size: 4500000,
+            },
+            {
+              name: 'mobile-shop-pos-windows-v0.1.0-rc.8-setup.exe',
+              browser_download_url: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/download/v0.1.0-rc.8/mobile-shop-pos-windows-v0.1.0-rc.8-setup.exe',
+              size: 2200000,
+            },
+          ],
+        },
+        {
+          tag_name: 'v0.1.0',
+          draft: false,
+          prerelease: false,
+          published_at: '2026-12-20T06:00:00Z',
+          body: 'Stable release',
+          html_url: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/tag/v0.1.0',
+          assets: [
+            {
+              name: 'mobile-shop-pos-windows-v0.1.0-setup.exe',
+              browser_download_url: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/download/v0.1.0/mobile-shop-pos-windows-v0.1.0-setup.exe',
+              size: 2100000,
+            },
+          ],
+        },
+      ],
     });
   });
 
@@ -641,5 +678,23 @@ describe('API Cyber-Security, RBAC Isolation, Performance & End-to-End Business 
     const dashMs = performance.now() - startDash;
     expect(dashRes.status).toBe(200);
     expect(dashMs).toBeLessThan(150);
+  });
+
+  it('serves /api/app-updates/latest filtered strictly by Stable vs Development channel', async () => {
+    const stableRes = await app.request('/api/app-updates/latest?channel=stable');
+    expect(stableRes.status).toBe(200);
+    const stableJson = await stableRes.json();
+    expect(stableJson.channel).toBe('stable');
+    expect(stableJson.hasRelease).toBe(true);
+    expect(stableJson.latest.version).toBe('0.1.0');
+    expect(stableJson.latest.isPrerelease).toBe(false);
+
+    const devRes = await app.request('/api/app-updates/latest?channel=development');
+    expect(devRes.status).toBe(200);
+    const devJson = await devRes.json();
+    expect(devJson.channel).toBe('development');
+    expect(devJson.hasRelease).toBe(true);
+    // SemVer 2.0: 0.1.0 > 0.1.0-rc.8 even on development channel!
+    expect(devJson.latest.version).toBe('0.1.0');
   });
 });

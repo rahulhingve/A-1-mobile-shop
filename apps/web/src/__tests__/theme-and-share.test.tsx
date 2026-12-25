@@ -9,7 +9,9 @@ import {
   isSafeExternalUrl,
   openExternalUrl,
   shareToWhatsApp,
+  triggerNativeOrWebPrint,
 } from '../lib/externalShare';
+import { resolveApiBase } from '../lib/api';
 import { ThemeProvider, THEME_STORAGE_KEY, useTheme } from '../lib/theme';
 import { InvoiceDocument } from '../components/InvoiceDocument';
 import type { InvoiceFullDTO } from '../lib/api';
@@ -107,6 +109,35 @@ describe('Cross-Platform Public Bill URL & WhatsApp Share Engine', () => {
 
     const url = buildPublicBillUrl('tok123.sig456', liveWorker, 'https://localhost');
     expect(url).toBe('https://demo-pos.example.workers.dev/bill/tok123.sig456');
+  });
+
+  it('resolveApiBase NEVER allows a baked http://localhost:8787 dev URL to break live HTTPS web domains', () => {
+    // Live HTTPS Cloudflare Worker SPA with accidental localhost dev env -> forced to same-origin ''!
+    expect(
+      resolveApiBase('http://localhost:8787', { protocol: 'https:', hostname: 'mobile-shop-pos-api.example.workers.dev' }),
+    ).toBe('');
+    // Android Capacitor wrapper (https://localhost) -> keeps configured remote worker URL!
+    expect(
+      resolveApiBase('https://mobile-shop-pos-api.example.workers.dev', { protocol: 'https:', hostname: 'localhost' }),
+    ).toBe('https://mobile-shop-pos-api.example.workers.dev');
+    // Windows Tauri wrapper (http://tauri.localhost) -> keeps configured remote worker URL!
+    expect(
+      resolveApiBase('https://mobile-shop-pos-api.example.workers.dev', { protocol: 'http:', hostname: 'tauri.localhost' }),
+    ).toBe('https://mobile-shop-pos-api.example.workers.dev');
+  });
+
+  it('triggerNativeOrWebPrint uses AndroidNative.printDocument on APK and window.print on Web/Windows', () => {
+    const printDocSpy = vi.fn().mockReturnValue(true);
+    (window as unknown as { AndroidNative: { printDocument: typeof printDocSpy } }).AndroidNative = {
+      printDocument: printDocSpy,
+    };
+    expect(triggerNativeOrWebPrint('A1-INV-101', 'A5')).toBe('android-print');
+    expect(printDocSpy).toHaveBeenCalledWith('A1-INV-101', 'A5');
+
+    delete (window as unknown as Record<string, unknown>).AndroidNative;
+    const winPrintSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+    expect(triggerNativeOrWebPrint('A1-INV-101', 'A4')).toBe('web-print');
+    expect(winPrintSpy).toHaveBeenCalledTimes(1);
   });
 
   it('strictly validates external URL protocols (blocks javascript: and file:)', () => {

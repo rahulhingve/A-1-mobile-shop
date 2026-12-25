@@ -145,24 +145,35 @@ describe('Zero-Leak Public Repository, Performance & Cross-Platform Packaging Gu
     const androidMain = fs.readFileSync(path.join(ROOT, 'apps/mobile/android-overrides/MainActivity.java'), 'utf8');
     const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/release-rc.yml'), 'utf8');
 
-    // Windows Tauri opener + secure CSP
+    // Windows Tauri opener + secure updater + CSP
     expect(cargo).toContain('tauri-plugin-opener');
+    expect(cargo).toContain('ureq');
     expect(mainRs).toContain('tauri_plugin_opener::init()');
+    expect(mainRs).toContain('download_and_launch_windows_update');
+    expect(mainRs).toContain('ALLOWED_RELEASE_PREFIX');
     expect(caps).toContain('"opener:default"');
     expect(tauriConf).toContain('wss:');
     expect(tauriConf).toContain("'wasm-unsafe-eval'");
 
-    // Android edge-to-edge WindowInsets + WhatsApp Intent + Dark Mode status bar bridge
+    // Android edge-to-edge WindowInsets + WhatsApp Intent + PrintManager + In-App APK Updater
     expect(androidMain).toContain('WindowInsetsCompat.Type.systemBars()');
     expect(androidMain).toContain('WindowInsetsCompat.Type.displayCutout()');
     expect(androidMain).toContain('openExternalUrl');
+    expect(androidMain).toContain('printDocument');
+    expect(androidMain).toContain('PrintManager');
+    expect(androidMain).toContain('downloadAndInstallApk');
+    expect(androidMain).toContain('FileProvider');
+    expect(androidMain).toContain('ALLOWED_UPDATE_PREFIX');
     expect(androidMain).toContain('setDarkMode');
     expect(androidMain).toContain('wa.me');
 
-    // Parallel CI builds & Android manifest injections
+    // Parallel CI builds, persistent release signing & Android manifest injections
     expect(workflow).toContain('com.whatsapp');
     expect(workflow).toContain('android.permission.CAMERA');
+    expect(workflow).toContain('android.permission.REQUEST_INSTALL_PACKAGES');
+    expect(workflow).toContain('ANDROID_KEYSTORE_BASE64');
     expect(workflow).toContain('cp android-overrides/MainActivity.java');
+    expect(workflow).toContain('cp android-overrides/file_paths.xml');
     const needsMatches = workflow.match(/needs:\s*security-and-channel-gate/g) ?? [];
     expect(needsMatches.length).toBeGreaterThanOrEqual(2);
   });

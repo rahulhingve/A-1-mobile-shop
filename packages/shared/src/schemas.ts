@@ -288,7 +288,14 @@ export function buildInvoiceWhatsAppMessage(params: {
     lines.push(`Status: *PAID IN FULL*`);
   }
   if (params.publicBillUrl) {
-    lines.push(``, `Digital Bill PDF Link:`, params.publicBillUrl);
+    lines.push(
+      ``,
+      `Digital Bill PDF Link:`,
+      params.publicBillUrl,
+      ``,
+      `Note: Please download and save your PDF bill within 30 days (link expires after 30 days).`,
+      `नोट: कृपया 30 दिनों के अंदर अपना PDF बिल डाउनलोड करके सेव कर लें (30 दिन बाद यह लिंक एक्सपायर हो जाएगी)।`,
+    );
   }
   lines.push(``, `Thank you for shopping with ${params.shopName}!`);
   return lines.join('\n');

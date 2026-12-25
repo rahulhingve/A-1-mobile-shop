@@ -17,7 +17,11 @@ import {
   UpdateRepairStatusSchema,
   ScanRelayPayloadSchema,
   calculateBill,
+  selectLatestReleaseForChannel,
+  type AppReleaseInfo,
+  type GitHubReleaseRaw,
   type Role,
+  type UpdateChannel,
 } from '@pos/shared';
 import type { AppEnv } from './env.js';
 import type { AppDatabase } from './db/client.js';
@@ -54,6 +58,7 @@ export interface AppDeps {
   realtime: IRealtimePublisher;
   loginLimiter?: SlidingWindowRateLimiter;
   waitUntil?: (work: Promise<unknown>) => void;
+  fetchReleases?: () => Promise<GitHubReleaseRaw[]>;
 }
 
 type AppVariables = {
@@ -83,6 +88,31 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     { user: AuthUser; sessionId: string; expiresAtMs: number; cachedAtMs: number }
   >();
   let shopInitializedCache = false;
+
+  // 5-minute in-isolate cache for GitHub Releases update metadata (avoids rate limits!)
+  const UPDATE_CACHE_TTL_MS = 5 * 60 * 1000;
+  let releasesCache: { fetchedAtMs: number; raw: GitHubReleaseRaw[] } | null = null;
+
+  async function fetchGitHubReleases(): Promise<GitHubReleaseRaw[]> {
+    if (deps.fetchReleases) return deps.fetchReleases();
+    const nowMs = Date.now();
+    if (releasesCache && nowMs - releasesCache.fetchedAtMs < UPDATE_CACHE_TTL_MS) {
+      return releasesCache.raw;
+    }
+    const res = await fetch('https://api.github.com/repos/rahulhingve/A-1-mobile-shop/releases?per_page=15', {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'MobileShopPOS-UpdateProxy/1.0',
+      },
+    });
+    if (!res.ok) {
+      if (releasesCache) return releasesCache.raw;
+      throw new Error(`GitHub Releases API returned ${res.status}`);
+    }
+    const raw = (await res.json()) as GitHubReleaseRaw[];
+    releasesCache = { fetchedAtMs: nowMs, raw: Array.isArray(raw) ? raw : [] };
+    return releasesCache.raw;
+  }
 
   function runInBackground(c: Context, work: Promise<unknown>): Promise<void> {
     const safeWork = work.catch((err) => {
@@ -348,7 +378,24 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   // =========================================================================
   // HEALTH & FIRST-RUN SETUP (ZERO HARDCODED SHOP DATA)
   // =========================================================================
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.6' }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.7' }));
+
+  // Auto-Update Manifest Proxy (Stable vs Development RC channels — cached 5 min, zero secrets!)
+  app.get('/api/app-updates/latest', async (c) => {
+    const rawChannel = (c.req.query('channel') ?? 'stable').toLowerCase();
+    const channel: UpdateChannel = rawChannel === 'development' ? 'development' : 'stable';
+    try {
+      const releases = await fetchGitHubReleases();
+      const latest: AppReleaseInfo | null = selectLatestReleaseForChannel(releases, channel);
+      return c.json({
+        channel,
+        hasRelease: Boolean(latest),
+        latest,
+      });
+    } catch {
+      return c.json({ channel, hasRelease: false, latest: null, unavailable: true }, 200);
+    }
+  });
 
   app.get('/api/setup/status', async (c) => {
     if (shopInitializedCache) {

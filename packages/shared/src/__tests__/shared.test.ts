@@ -12,6 +12,9 @@ import {
   buildUpiUri,
   buildWhatsAppUrl,
   buildInvoiceWhatsAppMessage,
+  compareSemver,
+  isNewerVersion,
+  selectLatestReleaseForChannel,
   CreateMobileUnitSchema,
   ShopSettingsUpdateSchema,
 } from '../index.js';
@@ -180,7 +183,7 @@ describe('@pos/shared — WhatsApp URL, Offline QR SVG & Strict Zod Validation',
     expect(buildWhatsAppUrl('', 'Broadcast')).toBe('https://wa.me/?text=Broadcast');
   });
 
-  it('builds complete invoice WhatsApp messages with Udhar balance & public bill link', () => {
+  it('builds complete invoice WhatsApp messages with Udhar balance, public bill link & bilingual 30-day notice', () => {
     const msg = buildInvoiceWhatsAppMessage({
       shopName: 'Demo Mobile Shop',
       customerName: 'Karan',
@@ -197,6 +200,62 @@ describe('@pos/shared — WhatsApp URL, Offline QR SVG & Strict Zod Validation',
     expect(msg).toContain('₹ 7,000.00');
     expect(msg).toContain('2027-01-15');
     expect(msg).toContain('https://example.workers.dev/bill/token.sig');
+    expect(msg).toContain('30 days');
+    expect(msg).toContain('30 दिनों');
+  });
+
+  it('compares SemVer versions accurately across RC prereleases and Stable releases', () => {
+    expect(compareSemver('v0.1.0-rc.7', 'v0.1.0-rc.6')).toBe(1);
+    expect(compareSemver('0.1.0-rc.10', '0.1.0-rc.9')).toBe(1);
+    expect(compareSemver('0.1.0', '0.1.0-rc.99')).toBe(1);
+    expect(compareSemver('0.2.0-rc.1', '0.1.0')).toBe(1);
+    expect(isNewerVersion('0.1.0-rc.8', '0.1.0-rc.7')).toBe(true);
+    expect(isNewerVersion('0.1.0-rc.7', '0.1.0-rc.7')).toBe(false);
+    expect(isNewerVersion('0.1.0-rc.6', '0.1.0-rc.7')).toBe(false);
+  });
+
+  it('selects latest release strictly per UpdateChannel (Stable vs Development)', () => {
+    const releases = [
+      {
+        tag_name: 'v0.1.0-rc.9',
+        draft: true,
+        prerelease: true,
+        assets: [{ name: 'app.apk', browser_download_url: 'https://example/draft.apk', size: 100 }],
+      },
+      {
+        tag_name: 'v0.1.0-rc.8',
+        draft: false,
+        prerelease: true,
+        assets: [
+          { name: 'mobile-shop-pos-android-v0.1.0-rc.8.apk', browser_download_url: 'https://example/rc8.apk', size: 4500000 },
+          { name: 'mobile-shop-pos-windows-v0.1.0-rc.8-setup.exe', browser_download_url: 'https://example/rc8.exe', size: 2200000 },
+        ],
+      },
+      {
+        tag_name: 'v0.1.0-rc.7',
+        draft: false,
+        prerelease: true,
+        assets: [{ name: 'mobile-shop-pos-android-v0.1.0-rc.7.apk', browser_download_url: 'https://example/rc7.apk', size: 4400000 }],
+      },
+    ];
+
+    expect(selectLatestReleaseForChannel(releases, 'stable')).toBeNull();
+    const devLatest = selectLatestReleaseForChannel(releases, 'development');
+    expect(devLatest?.version).toBe('0.1.0-rc.8');
+    expect(devLatest?.android?.url).toBe('https://example/rc8.apk');
+    expect(devLatest?.windows?.url).toBe('https://example/rc8.exe');
+
+    const withStable = [
+      ...releases,
+      {
+        tag_name: 'v0.1.0',
+        draft: false,
+        prerelease: false,
+        assets: [{ name: 'mobile-shop-pos-windows-v0.1.0-setup.exe', browser_download_url: 'https://example/stable.exe', size: 2300000 }],
+      },
+    ];
+    expect(selectLatestReleaseForChannel(withStable, 'stable')?.version).toBe('0.1.0');
+    expect(selectLatestReleaseForChannel(withStable, 'development')?.version).toBe('0.1.0');
   });
 
   it('generates valid SVG UPI QR code offline', () => {

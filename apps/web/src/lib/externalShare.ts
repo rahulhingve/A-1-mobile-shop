@@ -3,6 +3,8 @@ import { buildWhatsAppUrl } from '@pos/shared';
 interface AndroidNativeBridge {
   openExternalUrl?: (url: string) => boolean;
   shareText?: (title: string, text: string) => boolean;
+  printDocument?: (jobName: string, paperSize: string) => boolean;
+  downloadAndInstallApk?: (apkUrl: string, versionLabel: string) => boolean;
   setDarkMode?: (darkMode: boolean) => void;
 }
 
@@ -30,13 +32,20 @@ export function isSafeExternalUrl(rawUrl: string): boolean {
   }
 }
 
+export function detectAppPlatform(): 'android' | 'windows' | 'web' {
+  const win = getWin();
+  if (typeof win?.AndroidNative?.openExternalUrl === 'function') return 'android';
+  if (typeof win?.__TAURI_INTERNALS__?.invoke === 'function') return 'windows';
+  return 'web';
+}
+
 /**
  * Resolves the real public origin for customer-facing share links (/bill/:token).
  * Never emits internal wrapper origins like `https://localhost` (Capacitor Android)
  * or `http://tauri.localhost` (Tauri Windows) when VITE_API_BASE_URL is configured.
  */
 export function getPublicWebOrigin(
-  envApiBase: string | undefined = (import.meta.env.VITE_API_BASE_URL as string | undefined),
+  envApiBase: string | undefined = import.meta.env.VITE_API_BASE_URL as string | undefined,
   currentOrigin: string | undefined = typeof window !== 'undefined' ? window.location.origin : undefined,
 ): string {
   const configured = envApiBase?.trim().replace(/\/$/, '') || '';
@@ -101,7 +110,6 @@ export async function openExternalUrl(url: string): Promise<{ ok: boolean; metho
   const win = getWin();
   if (!win) return { ok: false, method: 'blocked' };
 
-  // 1. Android Capacitor Native Intent Bridge
   if (typeof win.AndroidNative?.openExternalUrl === 'function') {
     try {
       const ok = Boolean(win.AndroidNative.openExternalUrl(url));
@@ -111,7 +119,6 @@ export async function openExternalUrl(url: string): Promise<{ ok: boolean; metho
     }
   }
 
-  // 2. Windows Tauri v2 Native Opener Plugin (launches default browser / WhatsApp Desktop)
   if (typeof win.__TAURI_INTERNALS__?.invoke === 'function') {
     try {
       await win.__TAURI_INTERNALS__.invoke('plugin:opener|open_url', { url });
@@ -121,7 +128,6 @@ export async function openExternalUrl(url: string): Promise<{ ok: boolean; metho
     }
   }
 
-  // 3. Standard Web Browser
   try {
     const popup = win.open(url, '_blank', 'noopener,noreferrer');
     if (popup) return { ok: true, method: 'web' };
@@ -175,6 +181,36 @@ export async function shareMessageNatively(title: string, text: string): Promise
   }
   const copied = await copyTextToClipboard(text);
   return copied ? 'copied' : 'failed';
+}
+
+/**
+ * Triggers native Android PrintManager (Save as PDF / Wireless Printer) inside the APK,
+ * and standard browser/WebView2 print dialog on Windows EXE & Web!
+ */
+export function triggerNativeOrWebPrint(jobName: string, paperSize: 'A4' | 'A5'): 'android-print' | 'web-print' {
+  const styleId = 'pos-dynamic-page-size-style';
+  if (typeof document !== 'undefined') {
+    let styleEl = document.getElementById(styleId) as HTMLStyleElement | null;
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = styleId;
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent =
+      paperSize === 'A5'
+        ? '@page { size: A5 portrait; margin: 5mm; }'
+        : '@page { size: A4 portrait; margin: 6mm; }';
+  }
+
+  const win = getWin();
+  if (typeof win?.AndroidNative?.printDocument === 'function') {
+    const ok = Boolean(win.AndroidNative.printDocument(jobName, paperSize));
+    if (ok) return 'android-print';
+  }
+  if (typeof window !== 'undefined' && typeof window.print === 'function') {
+    window.print();
+  }
+  return 'web-print';
 }
 
 export function syncNativeDarkMode(darkMode: boolean): void {

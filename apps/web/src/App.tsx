@@ -34,6 +34,7 @@ import { clearAllMemoryCache, writeSwrCache } from './lib/cache';
 import { flushOfflineOutbox, getPendingOutboxCount, loadOfflineCache } from './lib/offline';
 import { useTheme, type ThemeMode } from './lib/theme';
 import { TopProgressBar, useToast } from './components/UiPrimitives';
+import { UpdateNotificationBanner, UpdateSettingsCard } from './components/UpdateCenter';
 import { SetupAndLogin } from './pages/SetupAndLogin';
 import { DashboardPage } from './pages/DashboardPage';
 import { InventoryPage } from './pages/InventoryPage';
@@ -45,7 +46,7 @@ import { PublicBillPage } from './pages/PublicBillPage';
 
 export const App: React.FC = () => {
   // Public standalone customer WhatsApp bill route: /bill/:token
-  const publicMatch = window.location.pathname.match(/^\/bill\/([^/]+)$/);
+  const publicMatch = window.location.pathname.match(/^\/bill\/([^/]+)\/?$/);
   if (publicMatch?.[1]) {
     return <PublicBillPage token={publicMatch[1]} />;
   }
@@ -467,6 +468,9 @@ const AuthenticatedPosApp: React.FC = () => {
           </div>
         </header>
 
+        {/* Automatic App Update Notification Banner (Stable / Development RC) */}
+        <UpdateNotificationBanner />
+
         {/* Live Remote Print Toast Alert */}
         {livePrintAlert && (
           <div className="no-print mx-4 mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-300 bg-blue-50 px-4 py-3 shadow-sm dark:border-blue-500/40 dark:bg-blue-950/60">
@@ -680,6 +684,10 @@ const AuthenticatedPosApp: React.FC = () => {
                   );
                 })}
               </div>
+            </div>
+
+            <div className="mt-3.5">
+              <UpdateSettingsCard compact />
             </div>
 
             <div className="mt-3.5 flex gap-2">

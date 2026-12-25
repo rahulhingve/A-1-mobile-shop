@@ -1,6 +1,24 @@
 import type { BillTheme, PaperSize, QrMode, Role, SignMode } from '@pos/shared';
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '';
+export function resolveApiBase(
+  configuredBase: string | undefined = import.meta.env.VITE_API_BASE_URL as string | undefined,
+  loc: { protocol?: string; hostname?: string } | undefined = typeof window !== 'undefined' ? window.location : undefined,
+): string {
+  const configured = configuredBase?.trim().replace(/\/$/, '') || '';
+  const isHostedHttpsWeb =
+    loc?.protocol === 'https:' &&
+    Boolean(loc.hostname) &&
+    !/^(localhost|127\.0\.0\.1|tauri\.localhost)$/i.test(loc.hostname ?? '');
+
+  // On any live HTTPS domain (e.g. Cloudflare Workers / custom domain), NEVER let a local dev
+  // `http://localhost:8787` env var hijack same-origin `/api/*` requests!
+  if (isHostedHttpsWeb && (!configured || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(configured))) {
+    return '';
+  }
+  return configured;
+}
+
+const API_BASE = resolveApiBase();
 const TOKEN_KEY = 'pos_auth_token_v1';
 
 // Global in-flight network request tracker powers the slim TopProgressBar automatically

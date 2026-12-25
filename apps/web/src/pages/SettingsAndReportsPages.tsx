@@ -4,6 +4,7 @@ import { Download, Monitor, Moon, Palette, Save, Shield, Sun, Upload, UserPlus }
 import { apiFetch, compressImageToBase64, resolveMediaUrl, type ShopSettingsDTO } from '../lib/api';
 import { useTheme, type ThemeMode } from '../lib/theme';
 import { ActionButton, TableSkeleton, useToast } from '../components/UiPrimitives';
+import { UpdateSettingsCard } from '../components/UpdateCenter';
 
 const BRAND_SWATCHES = [
   { name: 'Cobalt Blue', hex: '#1D4ED8' },
@@ -391,6 +392,9 @@ export const SettingsPage: React.FC<{
           </ActionButton>
         </div>
       </form>
+
+      {/* App Updates & Channel Selector (Stable vs Development RC) */}
+      <UpdateSettingsCard />
 
       {/* Staff RBAC Accounts Panel */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">

@@ -16,7 +16,13 @@ import {
   type SessionUser,
 } from '../lib/api';
 import { getMemoryCache, readSwrCache, writeSwrCache } from '../lib/cache';
-import { buildPublicBillUrl, copyTextToClipboard, shareMessageNatively, shareToWhatsApp } from '../lib/externalShare';
+import {
+  buildPublicBillUrl,
+  copyTextToClipboard,
+  shareMessageNatively,
+  shareToWhatsApp,
+  triggerNativeOrWebPrint,
+} from '../lib/externalShare';
 import { InvoiceDocument } from '../components/InvoiceDocument';
 import { ActionButton, TableSkeleton, useToast } from '../components/UiPrimitives';
 
@@ -133,20 +139,14 @@ export const InvoicesAndPrintQueuePage: React.FC<Props> = ({
   }
 
   async function handlePrintNow() {
-    const styleId = 'pos-dynamic-page-size-style';
-    let styleEl = document.getElementById(styleId) as HTMLStyleElement | null;
-    if (!styleEl) {
-      styleEl = document.createElement('style');
-      styleEl.id = styleId;
-      document.head.appendChild(styleEl);
-    }
     const effectivePaper = previewTheme === 'compact-a5' ? 'A5' : previewPaper;
-    styleEl.textContent =
-      effectivePaper === 'A5'
-        ? '@page { size: A5 portrait; margin: 5mm; }'
-        : '@page { size: A4 portrait; margin: 6mm; }';
-
-    window.print();
+    const jobName = activeBill
+      ? `${activeBill.shop?.shopName || 'MobileShop'}-${activeBill.invoice.invoiceNo}`
+      : 'Mobile-Shop-POS-Invoice';
+    const mode = triggerNativeOrWebPrint(jobName, effectivePaper);
+    if (mode === 'android-print') {
+      toast.info(`Opening Android Print / Save PDF (${effectivePaper})...`);
+    }
     if (activePrintJobId) {
       await apiFetch(`/api/print-queue/${activePrintJobId}/mark-printed`, { method: 'POST' }).catch(() => {});
       setActivePrintJobId(null);

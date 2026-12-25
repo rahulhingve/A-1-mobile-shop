@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0-rc.6)'
+        description: 'Release tag (e.g. v0.1.0-rc.7)'
         required: true
-        default: 'v0.1.0-rc.6'
+        default: 'v0.1.0-rc.7'
 
 permissions:
   contents: write
@@ -149,29 +149,97 @@ jobs:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
           VITE_PUSHER_KEY: ${{ vars.VITE_PUSHER_KEY || '' }}
           VITE_PUSHER_CLUSTER: ${{ vars.VITE_PUSHER_CLUSTER || 'ap2' }}
-      - name: Package Android APK with Capacitor 7, Edge-to-Edge Safe Areas, WhatsApp & Camera
+      - name: Package Signed Android APK (Persistent Keystore, Safe Areas, Print/PDF, WhatsApp & Updater)
         working-directory: apps/mobile
         shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           TAG="${{ needs.security-and-channel-gate.outputs.tag_name }}"
           APP_VER="${TAG#v}"
+          CORE="${APP_VER%%-*}"
+          IFS='.' read -r MAJ MIN PAT <<< "$CORE"
+          MAJ=${MAJ:-0}; MIN=${MIN:-1}; PAT=${PAT:-0}
+          if [[ "$APP_VER" == *"-rc."* ]]; then
+            RC_NUM="${APP_VER##*-rc.}"
+            RC_NUM="${RC_NUM//[^0-9]/}"
+            VER_CODE=$(( MAJ * 1000000 + MIN * 10000 + PAT * 100 + ${RC_NUM:-1} ))
+          else
+            VER_CODE=$(( MAJ * 1000000 + MIN * 10000 + PAT * 100 + 99 ))
+          fi
+          echo "Android versionName=${APP_VER}, versionCode=${VER_CODE}"
+
           npm init -y
           npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android
           npx cap sync android
+
           cp android-overrides/MainActivity.java android/app/src/main/java/com/mobileshop/pos/MainActivity.java
+          mkdir -p android/app/src/main/res/xml
+          cp android-overrides/file_paths.xml android/app/src/main/res/xml/file_paths.xml
+
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
             sed -i 's|</manifest>|    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n</manifest>|' "$MANIFEST"
           fi
+          if ! grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
+            sed -i 's|</manifest>|    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n</manifest>|' "$MANIFEST"
+          fi
           if ! grep -q "com.whatsapp" "$MANIFEST"; then
             sed -i 's|</manifest>|    <queries>\n        <package android:name="com.whatsapp" />\n        <package android:name="com.whatsapp.w4b" />\n        <intent>\n            <action android:name="android.intent.action.VIEW" />\n            <data android:scheme="https" />\n        </intent>\n    </queries>\n</manifest>|' "$MANIFEST"
           fi
-          sed -i "s/versionName \"[^\"]*\"/versionName \"${APP_VER}\"/" android/app/build.gradle || true
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk "../../../mobile-shop-pos-android-${TAG}.apk"
+
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/pos-release.p12"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            export ANDROID_KEYSTORE_PATH="$KEYSTORE_PATH"
+            cat >> android/app/build.gradle <<EOF
+
+          android {
+              defaultConfig {
+                  versionCode ${VER_CODE}
+                  versionName "${APP_VER}"
+              }
+              signingConfigs {
+                  release {
+                      storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                      storeType "PKCS12"
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled false
+                  }
+              }
+          }
+          EOF
+            cd android
+            chmod +x gradlew
+            ./gradlew assembleRelease --no-daemon
+            rm -f "$KEYSTORE_PATH"
+            cp app/build/outputs/apk/release/app-release.apk "../../../mobile-shop-pos-android-${TAG}.apk"
+          else
+            cat >> android/app/build.gradle <<EOF
+
+          android {
+              defaultConfig {
+                  versionCode ${VER_CODE}
+                  versionName "${APP_VER}"
+              }
+          }
+          EOF
+            cd android
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon
+            cp app/build/outputs/apk/debug/app-debug.apk "../../../mobile-shop-pos-android-${TAG}.apk"
+          fi
       - name: Upload Android APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

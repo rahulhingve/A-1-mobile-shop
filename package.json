@@ -1,6 +1,6 @@
 {
   "name": "mobile-shop-pos",
-  "version": "0.1.0-rc.6",
+  "version": "0.1.0-rc.7",
   "private": true,
   "description": "Offline-first Mobile Shop POS, IMEI Inventory, GST/Cash-Memo Billing, Udhar Khata, Repair Job Cards & Live Print Queue",
   "workspaces": [
