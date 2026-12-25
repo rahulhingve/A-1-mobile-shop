@@ -10,12 +10,13 @@ import {
   type QrMode,
   type SignMode,
 } from '@pos/shared';
-import { ArrowLeftRight, Plus, Printer, Receipt, ScanBarcode, Search, Trash2, WifiOff } from 'lucide-react';
+import { ArrowLeftRight, Plus, Printer, Receipt, ScanBarcode, Search, Trash2, UserCheck, WifiOff } from 'lucide-react';
 import { CameraBarcodeScanner } from '../components/CameraBarcodeScanner';
 import { ActionButton, useToast } from '../components/UiPrimitives';
 import {
   apiFetch,
   type AccessoryDTO,
+  type CustomerSummaryDTO,
   type InvoiceFullDTO,
   type MobileUnitDTO,
   type ShopSettingsDTO,
@@ -71,6 +72,13 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
   const [stockSearch, setStockSearch] = useState('');
   const [cart, setCart] = useState<CartLine[]>([]);
 
+  // Saved Customers Directory (0ms instant phone/name auto-fill!)
+  const [savedCustomers, setSavedCustomers] = useState<CustomerSummaryDTO[]>(
+    () => getMemoryCache<CustomerSummaryDTO[]>('customers_list') ?? [],
+  );
+  const [matchedCustomer, setMatchedCustomer] = useState<CustomerSummaryDTO | null>(null);
+  const [showCustSuggestions, setShowCustSuggestions] = useState(false);
+
   // Customer Details
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
@@ -112,24 +120,31 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
   useEffect(() => {
     let active = true;
     async function load() {
-      const [cu, ca] = await Promise.all([
+      const [cu, ca, cc] = await Promise.all([
         readSwrCache<MobileUnitDTO[]>('inventory_units'),
         readSwrCache<AccessoryDTO[]>('inventory_accessories'),
+        readSwrCache<CustomerSummaryDTO[]>('customers_list'),
       ]);
       if (active) {
         if (cu) setUnits(cu.filter((u) => u.status === 'IN_STOCK'));
         if (ca) setAccessories(ca.filter((a) => a.stockQty > 0));
+        if (cc) setSavedCustomers(cc);
         if (cu || ca) setLoadingStock(false);
       }
       try {
-        const [uRes, aRes] = await Promise.all([
+        const [uRes, aRes, cRes] = await Promise.all([
           apiFetch<{ units: MobileUnitDTO[] }>('/api/inventory/units?status=IN_STOCK'),
           apiFetch<{ accessories: AccessoryDTO[] }>('/api/inventory/accessories'),
+          apiFetch<{ customers: CustomerSummaryDTO[] }>('/api/customers').catch(() => null),
         ]);
         if (active) {
           setUnits(uRes.units);
           setAccessories(aRes.accessories.filter((a) => a.stockQty > 0));
           writeSwrCache('inventory_accessories', aRes.accessories);
+          if (cRes?.customers) {
+            setSavedCustomers(cRes.customers);
+            writeSwrCache('customers_list', cRes.customers);
+          }
         }
       } catch {
         // Already hydrated from offline cache above
@@ -142,6 +157,53 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
       active = false;
     };
   }, []);
+
+  function applySavedCustomer(c: CustomerSummaryDTO) {
+    setMatchedCustomer(c);
+    setCustName(c.name);
+    setCustPhone(c.phone);
+    setCustAddress(c.address || '');
+    setCustGstin(c.gstin || '');
+    setShowCustSuggestions(false);
+  }
+
+  function handleCustomerPhoneChange(raw: string) {
+    const digits = raw.replace(/\D/g, '').slice(0, 10);
+    setCustPhone(digits);
+    setShowCustSuggestions(digits.length >= 3);
+
+    if (digits.length === 10) {
+      const exact = savedCustomers.find((c) => c.phone === digits);
+      if (exact) {
+        applySavedCustomer(exact);
+        return;
+      }
+      setMatchedCustomer(null);
+      // Fast live lookup in case customer was just added from another device
+      void apiFetch<{ customer: CustomerSummaryDTO | null }>(`/api/customers/lookup?phone=${digits}`)
+        .then((res) => {
+          if (res.customer) {
+            applySavedCustomer(res.customer);
+          }
+        })
+        .catch(() => {});
+    } else if (matchedCustomer && matchedCustomer.phone !== digits) {
+      setMatchedCustomer(null);
+    }
+  }
+
+  const customerSuggestions = useMemo(() => {
+    const phoneDigits = custPhone.replace(/\D/g, '');
+    const nameQ = custName.trim().toLowerCase();
+    if (phoneDigits.length < 3 && nameQ.length < 2) return [];
+    return savedCustomers
+      .filter((c) => {
+        if (phoneDigits.length >= 3 && c.phone.includes(phoneDigits)) return true;
+        if (nameQ.length >= 2 && c.name.toLowerCase().includes(nameQ)) return true;
+        return false;
+      })
+      .slice(0, 5);
+  }, [savedCustomers, custPhone, custName]);
 
   const paidTotalPaise =
     rupeesToPaise(Number(cashRupees) || 0) +
@@ -419,9 +481,18 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
       setCustName('');
       setCustPhone('');
       setCustAddress('');
+      setCustGstin('');
+      setMatchedCustomer(null);
       setCashRupees('');
       setUpiRupees('');
       setCardRupees('');
+      // Refresh local saved customers cache silently so next bill sees this customer immediately!
+      void apiFetch<{ customers: CustomerSummaryDTO[] }>('/api/customers')
+        .then((cRes) => {
+          setSavedCustomers(cRes.customers);
+          writeSwrCache('customers_list', cRes.customers);
+        })
+        .catch(() => {});
       toast.success(`Bill ${res.invoice.invoiceNo} generated!`);
       onInvoiceCreated(res.invoice.id, res.fullInvoice);
     } catch (err) {
@@ -481,26 +552,40 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
           </div>
         )}
 
-        {/* Customer Box */}
+        {/* Customer Box with Instant Returning-Customer Auto-Fill */}
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <div className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            1. Customer Details
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              1. Customer Details (Auto-Saved for Future Bills)
+            </div>
+            {matchedCustomer && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10.5px] font-bold text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300">
+                <UserCheck className="h-3 w-3" />
+                Saved Customer{matchedCustomer.invoiceCount ? ` • ${matchedCustomer.invoiceCount} bill${matchedCustomer.invoiceCount > 1 ? 's' : ''}` : ''}
+              </span>
+            )}
           </div>
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <input
-              required
-              value={custName}
-              onChange={(e) => setCustName(e.target.value)}
-              placeholder="Customer Name *"
-              className={INPUT_SM}
-            />
             <input
               required
               type="tel"
               value={custPhone}
-              onChange={(e) => setCustPhone(e.target.value)}
-              placeholder="10-Digit Mobile Number *"
+              onFocus={() => setShowCustSuggestions(true)}
+              onChange={(e) => handleCustomerPhoneChange(e.target.value)}
+              placeholder="10-Digit Mobile Number * (auto-fills saved customer)"
               className={`${INPUT_SM} font-mono-num`}
+            />
+            <input
+              required
+              value={custName}
+              onFocus={() => setShowCustSuggestions(true)}
+              onChange={(e) => {
+                setCustName(e.target.value);
+                setShowCustSuggestions(true);
+              }}
+              placeholder="Customer Name *"
+              className={INPUT_SM}
             />
             <input
               value={custAddress}
@@ -515,6 +600,48 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               className={`${INPUT_SM} font-mono-num`}
             />
           </div>
+
+          {showCustSuggestions && customerSuggestions.length > 0 && !matchedCustomer && (
+            <div
+              role="listbox"
+              aria-label="Saved customer suggestions"
+              className="mt-2.5 divide-y divide-slate-100 overflow-hidden rounded-lg border border-blue-200 bg-blue-50/40 dark:divide-slate-800 dark:border-blue-500/30 dark:bg-slate-900/90"
+            >
+              {customerSuggestions.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => applySavedCustomer(c)}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition hover:bg-blue-100/60 dark:hover:bg-slate-800"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-bold text-slate-900 dark:text-slate-100">{c.name}</div>
+                    <div className="truncate font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
+                      +91 {c.phone}
+                      {c.address ? ` • ${c.address}` : ''}
+                    </div>
+                  </div>
+                  {c.totalDuePaise > 0 ? (
+                    <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 font-mono-num text-[10px] font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                      Udhar: {formatINR(c.totalDuePaise)}
+                    </span>
+                  ) : (
+                    <span className="shrink-0 text-[10.5px] font-semibold text-blue-700 dark:text-blue-400">
+                      Auto-fill
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {matchedCustomer && matchedCustomer.totalDuePaise > 0 && (
+            <div className="mt-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/50 dark:text-amber-200">
+              Note: {matchedCustomer.name} has an existing pending Udhar balance of{' '}
+              <strong className="font-mono-num">{formatINR(matchedCustomer.totalDuePaise)}</strong>
+              {matchedCustomer.nextDueDate ? ` (Due ${matchedCustomer.nextDueDate})` : ''}.
+            </div>
+          )}
         </div>
 
         {/* Stock Search & Quick Pick */}

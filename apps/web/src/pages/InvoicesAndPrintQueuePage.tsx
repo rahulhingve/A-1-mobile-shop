@@ -24,6 +24,7 @@ import {
   triggerNativeOrWebPrint,
 } from '../lib/externalShare';
 import { InvoiceDocument } from '../components/InvoiceDocument';
+import { ScaledInvoicePreview } from '../components/ScaledInvoicePreview';
 import { ActionButton, TableSkeleton, useToast } from '../components/UiPrimitives';
 
 interface Props {
@@ -507,14 +508,16 @@ export const InvoicesAndPrintQueuePage: React.FC<Props> = ({
             </div>
           </div>
 
-          <InvoiceDocument
-            data={activeBill}
-            overrideTheme={previewTheme}
-            overridePaperSize={previewPaper}
-            overrideSignMode={previewSign}
-            overrideQrMode={previewQr}
-            overridePrimaryColor={previewColor}
-          />
+          <ScaledInvoicePreview paperSize={previewTheme === 'compact-a5' ? 'A5' : previewPaper}>
+            <InvoiceDocument
+              data={activeBill}
+              overrideTheme={previewTheme}
+              overridePaperSize={previewPaper}
+              overrideSignMode={previewSign}
+              overrideQrMode={previewQr}
+              overridePrimaryColor={previewColor}
+            />
+          </ScaledInvoicePreview>
         </div>
       )}
     </div>

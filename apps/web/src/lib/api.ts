@@ -204,6 +204,8 @@ export interface CustomerSummaryDTO {
   phone: string;
   address: string;
   gstin: string;
+  notes?: string;
+  invoiceCount?: number;
   totalBilledPaise: number;
   totalDuePaise: number;
   nextDueDate: string;

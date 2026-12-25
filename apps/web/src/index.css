@@ -183,6 +183,16 @@ html.dark, html.dark body {
     backdrop-filter: none !important;
   }
 
+  .scaled-invoice-outer,
+  .scaled-invoice-frame,
+  .scaled-invoice-inner {
+    width: 100% !important;
+    max-width: none !important;
+    height: auto !important;
+    transform: none !important;
+    overflow: visible !important;
+  }
+
   .invoice-sheet-a4 {
     width: 100% !important;
     max-width: 198mm !important;

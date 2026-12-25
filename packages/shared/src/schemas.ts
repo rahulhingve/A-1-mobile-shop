@@ -163,6 +163,23 @@ export const InvoiceLineInputSchema = z.object({
     .optional(),
 });
 
+export const CustomerInputSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().trim().min(1).max(120),
+  phone: IndianPhoneSchema,
+  address: z.string().trim().max(300).optional().default(''),
+  gstin: GstinSchema.optional().default(''),
+  notes: z.string().trim().max(500).optional().default(''),
+});
+
+export const CustomerUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  phone: IndianPhoneSchema.optional(),
+  address: z.string().trim().max(300).optional(),
+  gstin: GstinSchema.optional(),
+  notes: z.string().trim().max(500).optional(),
+});
+
 export const CreateInvoiceSchema = z.object({
   clientInvoiceNo: z.string().trim().max(40).optional(), // Used for offline-created bills synced later
   invoiceType: z.enum(['SALE', 'REPAIR', 'ESTIMATE']).default('SALE'),

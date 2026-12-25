@@ -12,6 +12,8 @@ import {
   CreateMobileUnitSchema,
   CreateAccessorySchema,
   CreateInvoiceSchema,
+  CustomerInputSchema,
+  CustomerUpdateSchema,
   RecordPaymentSchema,
   CreateRepairJobSchema,
   UpdateRepairStatusSchema,
@@ -424,7 +426,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   // =========================================================================
   // HEALTH & FIRST-RUN SETUP (ZERO HARDCODED SHOP DATA)
   // =========================================================================
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.7' }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.8' }));
 
   // Auto-Update Manifest Proxy (Stable vs Development RC channels — cached 5 min, zero secrets!)
   app.get('/api/app-updates/latest', async (c) => {
@@ -1673,38 +1675,224 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   });
 
   // =========================================================================
-  // CUSTOMERS, UDHAR KHATA LEDGER & PARTIAL REPAYMENTS
+  // CUSTOMERS DIRECTORY, INSTANT PHONE LOOKUP, UDHAR KHATA & PARTIAL REPAYMENTS
   // =========================================================================
   app.get('/api/customers', requireAuth, async (c) => {
-    const custs = await db.select().from(schema.customers).orderBy(desc(schema.customers.updatedAt));
-    const allInvs = await db.select().from(schema.invoices);
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
 
-    const balanceMap = new Map<string, { totalBilled: number; totalDue: number; nextDueDate: string }>();
-    for (const inv of allInvs) {
-      if (inv.paymentStatus === 'VOID') continue;
-      const cur = balanceMap.get(inv.customerId) ?? { totalBilled: 0, totalDue: 0, nextDueDate: '' };
-      cur.totalBilled += inv.grandTotalPaise;
-      cur.totalDue += inv.balanceDuePaise;
-      if (inv.balanceDuePaise > 0 && inv.udharDueDate && (!cur.nextDueDate || inv.udharDueDate < cur.nextDueDate)) {
-        cur.nextDueDate = inv.udharDueDate;
-      }
-      balanceMap.set(inv.customerId, cur);
+    // Fast batched read: customers + SQL-aggregated invoice balances (zero full-table invoice scans!)
+    const [custRows, aggRes] = await Promise.all([
+      db.select().from(schema.customers).orderBy(desc(schema.customers.updatedAt)),
+      client.execute({
+        sql: `SELECT customer_id,
+                     COUNT(*) AS invoice_count,
+                     COALESCE(SUM(grand_total_paise), 0) AS total_billed,
+                     COALESCE(SUM(balance_due_paise), 0) AS total_due,
+                     MIN(CASE WHEN balance_due_paise > 0 AND udhar_due_date != '' THEN udhar_due_date ELSE NULL END) AS next_due_date
+              FROM invoices
+              WHERE payment_status != 'VOID'
+              GROUP BY customer_id`,
+        args: [],
+      }),
+    ]);
+
+    const balanceMap = new Map<string, { invoiceCount: number; totalBilled: number; totalDue: number; nextDueDate: string }>();
+    for (const row of aggRes.rows) {
+      balanceMap.set(String(row.customer_id), {
+        invoiceCount: Number(row.invoice_count ?? 0),
+        totalBilled: Number(row.total_billed ?? 0),
+        totalDue: Number(row.total_due ?? 0),
+        nextDueDate: row.next_due_date ? String(row.next_due_date) : '',
+      });
     }
 
-    return c.json({
-      customers: custs.map((cu) => {
-        const stats = balanceMap.get(cu.id) ?? { totalBilled: 0, totalDue: 0, nextDueDate: '' };
+    const mapped = custRows
+      .filter((cu) => {
+        if (!q) return true;
+        return (
+          cu.phone.includes(q.replace(/\D/g, '') || q) ||
+          cu.name.toLowerCase().includes(q) ||
+          cu.address.toLowerCase().includes(q)
+        );
+      })
+      .map((cu) => {
+        const stats = balanceMap.get(cu.id) ?? { invoiceCount: 0, totalBilled: 0, totalDue: 0, nextDueDate: '' };
         return {
           id: cu.id,
           name: cu.name,
           phone: cu.phone,
           address: cu.address,
           gstin: cu.gstin,
+          notes: cu.notes,
+          invoiceCount: stats.invoiceCount,
           totalBilledPaise: stats.totalBilled,
           totalDuePaise: stats.totalDue,
           nextDueDate: stats.nextDueDate,
         };
-      }),
+      });
+
+    return c.json({ customers: mapped });
+  });
+
+  app.get('/api/customers/lookup', requireAuth, async (c) => {
+    const rawPhone = (c.req.query('phone') ?? '').replace(/\D/g, '').slice(-10);
+    if (rawPhone.length < 4) {
+      return c.json({ customer: null });
+    }
+    const found = await db
+      .select()
+      .from(schema.customers)
+      .where(eq(schema.customers.phone, rawPhone))
+      .limit(1);
+    const cu = found[0];
+    if (!cu) return c.json({ customer: null });
+
+    const balRes = await client.execute({
+      sql: `SELECT COUNT(*) AS invoice_count,
+                   COALESCE(SUM(grand_total_paise), 0) AS total_billed,
+                   COALESCE(SUM(balance_due_paise), 0) AS total_due,
+                   MIN(CASE WHEN balance_due_paise > 0 AND udhar_due_date != '' THEN udhar_due_date ELSE NULL END) AS next_due_date
+            FROM invoices
+            WHERE customer_id = ? AND payment_status != 'VOID'`,
+      args: [cu.id],
+    });
+    const r = balRes.rows[0];
+    return c.json({
+      customer: {
+        id: cu.id,
+        name: cu.name,
+        phone: cu.phone,
+        address: cu.address,
+        gstin: cu.gstin,
+        notes: cu.notes,
+        invoiceCount: Number(r?.invoice_count ?? 0),
+        totalBilledPaise: Number(r?.total_billed ?? 0),
+        totalDuePaise: Number(r?.total_due ?? 0),
+        nextDueDate: r?.next_due_date ? String(r.next_due_date) : '',
+      },
+    });
+  });
+
+  // Save or Upsert Customer directly into shop Customer Directory (by 10-digit phone — zero duplicates!)
+  app.post('/api/customers', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = CustomerInputSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const now = new Date().toISOString();
+
+    const existing = await db
+      .select()
+      .from(schema.customers)
+      .where(eq(schema.customers.phone, d.phone))
+      .limit(1);
+
+    if (existing[0]) {
+      const updated = {
+        name: d.name,
+        address: d.address || existing[0].address,
+        gstin: d.gstin || existing[0].gstin,
+        notes: d.notes || existing[0].notes,
+        updatedAt: now,
+      };
+      await db.update(schema.customers).set(updated).where(eq(schema.customers.id, existing[0].id));
+      await runInBackground(c, writeAudit(c.get('user').id, 'CUSTOMER_UPDATE', 'customer', existing[0].id, { phone: d.phone }));
+      return c.json(
+        {
+          existed: true,
+          customer: {
+            id: existing[0].id,
+            phone: existing[0].phone,
+            ...updated,
+            invoiceCount: 0,
+            totalBilledPaise: 0,
+            totalDuePaise: 0,
+            nextDueDate: '',
+          },
+        },
+        200,
+      );
+    }
+
+    const id = newId();
+    const record = {
+      id,
+      name: d.name,
+      phone: d.phone,
+      address: d.address,
+      gstin: d.gstin,
+      idProofMediaKey: null,
+      notes: d.notes,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await db.insert(schema.customers).values(record);
+    await runInBackground(c, writeAudit(c.get('user').id, 'CUSTOMER_CREATE', 'customer', id, { phone: d.phone }));
+    return c.json(
+      {
+        existed: false,
+        customer: {
+          id,
+          name: record.name,
+          phone: record.phone,
+          address: record.address,
+          gstin: record.gstin,
+          notes: record.notes,
+          invoiceCount: 0,
+          totalBilledPaise: 0,
+          totalDuePaise: 0,
+          nextDueDate: '',
+        },
+      },
+      201,
+    );
+  });
+
+  app.patch('/api/customers/:id', requireAuth, async (c) => {
+    const id = c.req.param('id') ?? '';
+    if (!id) return c.json({ error: 'Invalid customer ID' }, 400);
+    const body = await c.req.json().catch(() => null);
+    const parsed = CustomerUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
+    }
+    const existing = await db.select().from(schema.customers).where(eq(schema.customers.id, id)).limit(1);
+    if (!existing[0]) return c.json({ error: 'Customer not found' }, 404);
+
+    if (parsed.data.phone && parsed.data.phone !== existing[0].phone) {
+      const dup = await db
+        .select({ id: schema.customers.id })
+        .from(schema.customers)
+        .where(eq(schema.customers.phone, parsed.data.phone))
+        .limit(1);
+      if (dup.length > 0) {
+        return c.json({ error: 'Another customer already uses this 10-digit mobile number' }, 409);
+      }
+    }
+
+    const updates: Partial<typeof schema.customers.$inferInsert> = {
+      updatedAt: new Date().toISOString(),
+    };
+    if (parsed.data.name !== undefined) updates.name = parsed.data.name;
+    if (parsed.data.phone !== undefined) updates.phone = parsed.data.phone;
+    if (parsed.data.address !== undefined) updates.address = parsed.data.address;
+    if (parsed.data.gstin !== undefined) updates.gstin = parsed.data.gstin;
+    if (parsed.data.notes !== undefined) updates.notes = parsed.data.notes;
+
+    await db.update(schema.customers).set(updates).where(eq(schema.customers.id, id));
+    await runInBackground(c, writeAudit(c.get('user').id, 'CUSTOMER_UPDATE', 'customer', id, updates));
+    const fresh = (await db.select().from(schema.customers).where(eq(schema.customers.id, id)).limit(1))[0]!;
+    return c.json({
+      customer: {
+        id: fresh.id,
+        name: fresh.name,
+        phone: fresh.phone,
+        address: fresh.address,
+        gstin: fresh.gstin,
+        notes: fresh.notes,
+      },
     });
   });
 

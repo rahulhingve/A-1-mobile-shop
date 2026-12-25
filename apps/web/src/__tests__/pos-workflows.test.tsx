@@ -349,4 +349,79 @@ describe('Core POS Workflows — Inventory, Billing, Khata, Repairs, Settings & 
       expect(screen.getByText(/invalid or no longer available/i)).toBeInTheDocument();
     });
   });
+
+  it('BillingPosPage auto-fills returning customer details by 10-digit phone and warns on existing Udhar', async () => {
+    setMemoryCache('inventory_units', [SAMPLE_UNIT]);
+    setMemoryCache('inventory_accessories', [SAMPLE_ACC]);
+    setMemoryCache('customers_list', [
+      {
+        id: 'cust-ret-1',
+        name: 'Demo Returning Customer',
+        phone: '9876543210',
+        address: 'Main Market, Demo City',
+        gstin: '',
+        invoiceCount: 2,
+        totalBilledPaise: 2500000,
+        totalDuePaise: 350000,
+        nextDueDate: '2027-01-20',
+      },
+    ]);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inventory/units')) return new Response(JSON.stringify({ units: [SAMPLE_UNIT] }), { status: 200 });
+      if (url.includes('/api/inventory/accessories')) return new Response(JSON.stringify({ accessories: [SAMPLE_ACC] }), { status: 200 });
+      return new Response(JSON.stringify({ customers: [] }), { status: 200 });
+    });
+
+    wrap(<BillingPosPage settings={SHOP_SETTINGS} online={true} onInvoiceCreated={vi.fn()} onOutboxChanged={vi.fn()} />);
+
+    const phoneInput = screen.getByPlaceholderText(/10-Digit Mobile Number/i);
+    fireEvent.change(phoneInput, { target: { value: '9876543210' } });
+
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText(/Customer Name/i)).toHaveValue('Demo Returning Customer');
+      expect(screen.getByPlaceholderText(/Village \/ Town \/ Address/i)).toHaveValue('Main Market, Demo City');
+      expect(screen.getByText(/Saved Customer/i)).toBeInTheDocument();
+      expect(screen.getByText(/existing pending Udhar balance/i)).toBeInTheDocument();
+    });
+  });
+
+  it('KhataPage lets owner add a new customer directly into the All Saved Customers directory', async () => {
+    setMemoryCache('customers_list', []);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/customers') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            existed: false,
+            customer: {
+              id: 'c-new',
+              name: 'Demo Directory Buyer',
+              phone: '9123456789',
+              address: 'Station Road',
+              gstin: '',
+              totalBilledPaise: 0,
+              totalDuePaise: 0,
+              nextDueDate: '',
+            },
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response(JSON.stringify({ customers: [] }), { status: 200 });
+    });
+
+    wrap(<KhataPage settings={SHOP_SETTINGS} />);
+    fireEvent.click(screen.getByRole('button', { name: /Add Customer/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Customer Name/i), { target: { value: 'Demo Directory Buyer' } });
+    fireEvent.change(screen.getByPlaceholderText(/10-Digit Mobile/i), { target: { value: '9123456789' } });
+    fireEvent.change(screen.getByPlaceholderText(/Village \/ Town \/ Address/i), { target: { value: 'Station Road' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save Customer/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Demo Directory Buyer')).toBeInTheDocument();
+      expect(screen.getByText(/Customer saved to directory/i)).toBeInTheDocument();
+    });
+  });
 });

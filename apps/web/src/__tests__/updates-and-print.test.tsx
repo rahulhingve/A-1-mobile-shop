@@ -182,5 +182,11 @@ describe('Auto-Update Notification Banner, Stable/Dev Channel Switcher & Public 
 
     fireEvent.click(screen.getByRole('button', { name: /Download \/ Print PDF/i }));
     expect(printSpy).toHaveBeenCalledTimes(1);
+
+    // Toggle between Mobile View and Print Sheet cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Mobile View/i }));
+    expect(screen.getByText(/Verified Digital Bill/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /A4 Sheet/i }));
+    expect(screen.queryByText(/Verified Digital Bill/i)).not.toBeInTheDocument();
   });
 });

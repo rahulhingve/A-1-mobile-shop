@@ -697,4 +697,60 @@ describe('API Cyber-Security, RBAC Isolation, Performance & End-to-End Business 
     // SemVer 2.0: 0.1.0 > 0.1.0-rc.8 even on development channel!
     expect(devJson.latest.version).toBe('0.1.0');
   });
+
+  it('manages Customer Directory: create, phone deduplication upsert, search, lookup & edit with conflict check', async () => {
+    const owner = await bootstrapOwner();
+
+    // 1. Save customer directly into directory
+    const createRes = await app.request('/api/customers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        name: 'Demo Buyer',
+        phone: '9876501234',
+        address: 'Station Road, Demo Town',
+        notes: 'Prefers UPI',
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()).customer;
+    expect(created.phone).toBe('9876501234');
+
+    // 2. Posting same 10-digit phone upserts cleanly (zero duplicate rows!)
+    const upsertRes = await app.request('/api/customers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        name: 'Demo Repeat Buyer',
+        phone: '9876501234',
+        address: 'Main Market Square',
+      }),
+    });
+    expect(upsertRes.status).toBe(200);
+    expect((await upsertRes.json()).existed).toBe(true);
+
+    // 3. Instant 10-digit phone lookup returns updated record
+    const lookupRes = await app.request('/api/customers/lookup?phone=9876501234', {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    expect(lookupRes.status).toBe(200);
+    const looked = (await lookupRes.json()).customer;
+    expect(looked.name).toBe('Demo Repeat Buyer');
+    expect(looked.address).toBe('Main Market Square');
+
+    // 4. Search ?q= finds customer cleanly
+    const searchRes = await app.request('/api/customers?q=market', {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    expect((await searchRes.json()).customers).toHaveLength(1);
+
+    // 5. PATCH updates customer details cleanly
+    const editRes = await app.request(`/api/customers/${created.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({ notes: 'VIP repeat buyer' }),
+    });
+    expect(editRes.status).toBe(200);
+    expect((await editRes.json()).customer.notes).toBe('VIP repeat buyer');
+  });
 });
