@@ -25,7 +25,7 @@ function walkFiles(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-describe('Zero-Leak Public Repository & Build Bundle Security Tests', () => {
+describe('Zero-Leak Public Repository, Performance & Cross-Platform Packaging Guards', () => {
   it('verifies .gitignore strictly blocks secrets, keystores, local DBs, and private shop folders', () => {
     const gitignore = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8');
     const mustIgnore = [
@@ -76,7 +76,7 @@ describe('Zero-Leak Public Repository & Build Bundle Security Tests', () => {
   it('verifies source code contains zero hardcoded real secrets, tokens, or personal shop PII', () => {
     const files = walkFiles(ROOT).filter(
       (f) =>
-        /\.(ts|tsx|js|jsx|json|yml|yaml|md|html|css)$/.test(f) &&
+        /\.(ts|tsx|js|jsx|json|yml|yaml|md|html|css|java|rs|toml)$/.test(f) &&
         !f.endsWith('security-leak.test.ts') &&
         !f.endsWith('package-lock.json') &&
         !f.endsWith('project.md'),
@@ -101,7 +101,7 @@ describe('Zero-Leak Public Repository & Build Bundle Security Tests', () => {
   it('verifies built frontend bundle (when present) leaks ZERO server-only secret identifiers', () => {
     const distAssetsDir = path.join(ROOT, 'apps/web/dist/assets');
     if (!fs.existsSync(distAssetsDir)) {
-      return; // Checked automatically after `npm run build` in `npm run verify`
+      return;
     }
 
     const serverOnlySecretNames = [
@@ -125,5 +125,45 @@ describe('Zero-Leak Public Repository & Build Bundle Security Tests', () => {
         );
       }
     }
+  });
+
+  it('enforces Cloudflare Worker performance guards (zero per-request DDL + Smart Placement + waitUntil ctx)', () => {
+    const workerSrc = fs.readFileSync(path.join(ROOT, 'apps/api/src/worker.ts'), 'utf8');
+    const wranglerToml = fs.readFileSync(path.join(ROOT, 'apps/api/wrangler.toml'), 'utf8');
+
+    expect(workerSrc).not.toContain('initDatabase(');
+    expect(workerSrc).toContain('app.fetch(request, rawEnv, ctx)');
+    expect(wranglerToml).toContain('[placement]');
+    expect(wranglerToml).toContain('mode = "smart"');
+  });
+
+  it('verifies Windows Tauri opener, Android safe-area/WhatsApp bridge & concurrent CI workflow integrity', () => {
+    const cargo = fs.readFileSync(path.join(ROOT, 'apps/desktop/src-tauri/Cargo.toml'), 'utf8');
+    const mainRs = fs.readFileSync(path.join(ROOT, 'apps/desktop/src-tauri/src/main.rs'), 'utf8');
+    const caps = fs.readFileSync(path.join(ROOT, 'apps/desktop/src-tauri/capabilities/default.json'), 'utf8');
+    const tauriConf = fs.readFileSync(path.join(ROOT, 'apps/desktop/src-tauri/tauri.conf.json'), 'utf8');
+    const androidMain = fs.readFileSync(path.join(ROOT, 'apps/mobile/android-overrides/MainActivity.java'), 'utf8');
+    const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/release-rc.yml'), 'utf8');
+
+    // Windows Tauri opener + secure CSP
+    expect(cargo).toContain('tauri-plugin-opener');
+    expect(mainRs).toContain('tauri_plugin_opener::init()');
+    expect(caps).toContain('"opener:default"');
+    expect(tauriConf).toContain('wss:');
+    expect(tauriConf).toContain("'wasm-unsafe-eval'");
+
+    // Android edge-to-edge WindowInsets + WhatsApp Intent + Dark Mode status bar bridge
+    expect(androidMain).toContain('WindowInsetsCompat.Type.systemBars()');
+    expect(androidMain).toContain('WindowInsetsCompat.Type.displayCutout()');
+    expect(androidMain).toContain('openExternalUrl');
+    expect(androidMain).toContain('setDarkMode');
+    expect(androidMain).toContain('wa.me');
+
+    // Parallel CI builds & Android manifest injections
+    expect(workflow).toContain('com.whatsapp');
+    expect(workflow).toContain('android.permission.CAMERA');
+    expect(workflow).toContain('cp android-overrides/MainActivity.java');
+    const needsMatches = workflow.match(/needs:\s*security-and-channel-gate/g) ?? [];
+    expect(needsMatches.length).toBeGreaterThanOrEqual(2);
   });
 });

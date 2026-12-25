@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0-rc.5)'
+        description: 'Release tag (e.g. v0.1.0-rc.6)'
         required: true
-        default: 'v0.1.0-rc.5'
+        default: 'v0.1.0-rc.6'
 
 permissions:
   contents: write
@@ -149,7 +149,7 @@ jobs:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
           VITE_PUSHER_KEY: ${{ vars.VITE_PUSHER_KEY || '' }}
           VITE_PUSHER_CLUSTER: ${{ vars.VITE_PUSHER_CLUSTER || 'ap2' }}
-      - name: Package Android APK with Capacitor 7 & Camera Permissions
+      - name: Package Android APK with Capacitor 7, Edge-to-Edge Safe Areas, WhatsApp & Camera
         working-directory: apps/mobile
         shell: bash
         run: |
@@ -159,9 +159,13 @@ jobs:
           npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android
           npx cap sync android
+          cp android-overrides/MainActivity.java android/app/src/main/java/com/mobileshop/pos/MainActivity.java
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
             sed -i 's|</manifest>|    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n</manifest>|' "$MANIFEST"
+          fi
+          if ! grep -q "com.whatsapp" "$MANIFEST"; then
+            sed -i 's|</manifest>|    <queries>\n        <package android:name="com.whatsapp" />\n        <package android:name="com.whatsapp.w4b" />\n        <intent>\n            <action android:name="android.intent.action.VIEW" />\n            <data android:scheme="https" />\n        </intent>\n    </queries>\n</manifest>|' "$MANIFEST"
           fi
           sed -i "s/versionName \"[^\"]*\"/versionName \"${APP_VER}\"/" android/app/build.gradle || true
           cd android

@@ -1,0 +1,352 @@
+// @vitest-environment jsdom
+import React from 'react';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import '@testing-library/jest-dom/vitest';
+import { computeImeiCheckDigit } from '@pos/shared';
+import { ThemeProvider } from '../lib/theme';
+import { ToastProvider, ActionButton, TopProgressBar } from '../components/UiPrimitives';
+import { clearAllMemoryCache, setMemoryCache } from '../lib/cache';
+import { InventoryPage } from '../pages/InventoryPage';
+import { BillingPosPage } from '../pages/BillingPosPage';
+import { KhataPage, RepairsPage } from '../pages/KhataAndRepairsPages';
+import { SettingsPage } from '../pages/SettingsAndReportsPages';
+import { PublicBillPage } from '../pages/PublicBillPage';
+import type { AccessoryDTO, MobileUnitDTO, SessionUser, ShopSettingsDTO } from '../lib/api';
+
+const OWNER_USER: SessionUser = {
+  id: 'u-owner',
+  name: 'Demo Owner',
+  phone: '9000000001',
+  role: 'OWNER',
+  maxDiscountPaise: 50000000,
+};
+
+const STAFF_USER: SessionUser = {
+  id: 'u-staff',
+  name: 'Counter Staff',
+  phone: '9000000002',
+  role: 'STAFF',
+  maxDiscountPaise: 25000,
+};
+
+const SHOP_SETTINGS: ShopSettingsDTO = {
+  shopName: 'Demo Mobile Shop',
+  tagline: 'Smart Choice',
+  proprietorName: 'Demo Owner',
+  address: 'Main Market, UP',
+  phone: '9000000001',
+  gstin: '09AAAAA0000A1Z5',
+  stateCode: '09',
+  upiId: 'demo@upi',
+  invoicePrefix: 'DEMO-',
+  nextInvoiceSeq: 101,
+  defaultGstEnabled: false,
+  defaultGstMode: 'INCLUSIVE',
+  defaultTheme: 'modern-blue',
+  defaultPaperSize: 'A4',
+  defaultSignMode: 'DIGITAL',
+  defaultQrMode: 'DYNAMIC_BALANCE',
+  primaryColor: '#1D4ED8',
+  declarationText: 'Goods once sold will not be returned.',
+  logoMediaKey: null,
+  signatureMediaKey: null,
+  logoUrl: null,
+  signatureUrl: null,
+};
+
+const VALID_IMEI = '35123456789012' + computeImeiCheckDigit('35123456789012');
+
+const SAMPLE_UNIT: MobileUnitDTO = {
+  id: 'unit-1',
+  unitType: 'NEW',
+  brand: 'Samsung',
+  model: 'Galaxy A15 5G',
+  color: 'Blue',
+  ramStorage: '6/128 GB',
+  imei1: VALID_IMEI,
+  imei2: '',
+  serialNo: '',
+  hsnCode: '8517',
+  purchasePricePaise: 1200000,
+  sellingPricePaise: 1500000,
+  warrantyMonths: 12,
+  conditionNotes: '',
+  status: 'IN_STOCK',
+  createdAt: '2026-12-25T05:00:00.000Z',
+};
+
+const SAMPLE_ACC: AccessoryDTO = {
+  id: 'acc-1',
+  sku: 'CHG-20W',
+  category: 'CHARGER',
+  name: '20W Fast Charger',
+  hsnCode: '8504',
+  purchasePricePaise: 20000,
+  sellingPricePaise: 50000,
+  gstRatePercent: 18,
+  stockQty: 5,
+  lowStockThreshold: 2,
+};
+
+function wrap(ui: React.ReactElement) {
+  return render(
+    <ThemeProvider>
+      <ToastProvider>{ui}</ToastProvider>
+    </ThemeProvider>,
+  );
+}
+
+describe('Core POS Workflows — Inventory, Billing, Khata, Repairs, Settings & UI Primitives', () => {
+  beforeEach(() => {
+    cleanup();
+    clearAllMemoryCache();
+    localStorage.clear();
+    delete (window as unknown as Record<string, unknown>).AndroidNative;
+    vi.restoreAllMocks();
+  });
+
+  it('ActionButton displays loadingText & locks clicks when loading, and TopProgressBar toggles cleanly', () => {
+    const onClick = vi.fn();
+    const { rerender } = wrap(
+      <>
+        <TopProgressBar active={true} />
+        <ActionButton loading={true} loadingText="Saving..." onClick={onClick}>
+          Save
+        </ActionButton>
+      </>,
+    );
+
+    expect(screen.getByLabelText('Syncing data')).toBeInTheDocument();
+    const btn = screen.getByRole('button', { name: /Saving.../i });
+    expect(btn).toBeDisabled();
+    expect(btn).toHaveAttribute('aria-busy', 'true');
+    fireEvent.click(btn);
+    expect(onClick).not.toHaveBeenCalled();
+
+    rerender(
+      <ThemeProvider>
+        <ToastProvider>
+          <TopProgressBar active={false} />
+          <ActionButton loading={false} onClick={onClick}>
+            Save
+          </ActionButton>
+        </ToastProvider>
+      </ThemeProvider>,
+    );
+    expect(screen.queryByLabelText('Syncing data')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Save$/i }));
+    expect(onClick).toHaveBeenCalledTimes(1);
+  });
+
+  it('InventoryPage adds a new mobile with optimistic immediate list insertion and shows toast', async () => {
+    setMemoryCache('inventory_units', []);
+    setMemoryCache('inventory_accessories', []);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/inventory/units') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ unit: SAMPLE_UNIT }), { status: 201 });
+      }
+      if (url.includes('/api/inventory/units')) {
+        return new Response(JSON.stringify({ units: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ accessories: [] }), { status: 200 });
+    });
+
+    wrap(<InventoryPage user={OWNER_USER} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Add New Mobile/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Samsung \/ Vivo/i), { target: { value: 'Samsung' } });
+    fireEvent.change(screen.getByPlaceholderText(/Galaxy A15/i), { target: { value: 'Galaxy A15 5G' } });
+    fireEvent.change(screen.getByPlaceholderText(/15-digit IMEI 1/i), { target: { value: VALID_IMEI } });
+    fireEvent.change(screen.getByPlaceholderText(/Cost in ₹/i), { target: { value: '12000' } });
+    fireEvent.change(screen.getByPlaceholderText(/Sale price in ₹/i), { target: { value: '15000' } });
+
+    fireEvent.click(screen.getByRole('button', { name: /Save to Inventory/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Samsung Galaxy A15 5G/i)).toBeInTheDocument();
+      expect(screen.getByText(/added to inventory/i)).toBeInTheDocument();
+    });
+  });
+
+  it('InventoryPage hides Purchase Cost column for STAFF and rolls back accessory stock on API error', async () => {
+    setMemoryCache('inventory_units', [SAMPLE_UNIT]);
+    setMemoryCache('inventory_accessories', [SAMPLE_ACC]);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/stock') && init?.method === 'PATCH') {
+        return new Response(JSON.stringify({ error: 'Server conflict' }), { status: 409 });
+      }
+      if (url.includes('/api/inventory/units')) {
+        return new Response(JSON.stringify({ units: [SAMPLE_UNIT] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ accessories: [SAMPLE_ACC] }), { status: 200 });
+    });
+
+    wrap(<InventoryPage user={STAFF_USER} />);
+    expect(screen.queryByText(/Purchase \(Cost\)/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Accessories & Parts/i }));
+    expect(screen.getByText('20W Fast Charger')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTitle('Restock +1'));
+    // After 409 error, stock rolls back to 5 and toast error appears
+    await waitFor(() => {
+      expect(screen.getByText('5')).toBeInTheDocument();
+      expect(screen.getByText(/Server conflict/i)).toBeInTheDocument();
+    });
+  });
+
+  it('BillingPosPage adds mobile to cart, applies exchange & full cash, submits bill and hands fullInvoice immediately', async () => {
+    setMemoryCache('inventory_units', [SAMPLE_UNIT]);
+    setMemoryCache('inventory_accessories', [SAMPLE_ACC]);
+
+    const fakeFull = {
+      invoice: { id: 'inv-55', invoiceNo: 'DEMO-0101', grandTotalPaise: 1500000 },
+      customer: { name: 'Amit', phone: '9876543210' },
+      items: [],
+      payments: [],
+      shop: null,
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/invoices') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({ invoice: { id: 'inv-55', invoiceNo: 'DEMO-0101' }, fullInvoice: fakeFull }),
+          { status: 201 },
+        );
+      }
+      if (url.includes('/api/inventory/units')) {
+        return new Response(JSON.stringify({ units: [SAMPLE_UNIT] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ accessories: [SAMPLE_ACC] }), { status: 200 });
+    });
+
+    const onCreated = vi.fn();
+    wrap(<BillingPosPage settings={SHOP_SETTINGS} online={true} onInvoiceCreated={onCreated} onOutboxChanged={vi.fn()} />);
+
+    fireEvent.change(screen.getByPlaceholderText(/Customer Name/i), { target: { value: 'Amit Kumar' } });
+    fireEvent.change(screen.getByPlaceholderText(/10-Digit Mobile Number/i), { target: { value: '9876543210' } });
+
+    // Click mobile quick-add card
+    fireEvent.click(screen.getByText(/Samsung Galaxy A15 5G/i));
+    fireEvent.click(screen.getByRole('button', { name: /Full Cash/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Save & Preview Branded Bill/i }));
+
+    await waitFor(() => {
+      expect(onCreated).toHaveBeenCalledWith('inv-55', fakeFull);
+    });
+  });
+
+  it('KhataPage sends WhatsApp Udhar reminder via native bridge and copies reminder cleanly', async () => {
+    const openSpy = vi.fn().mockReturnValue(true);
+    (window as unknown as { AndroidNative: { openExternalUrl: typeof openSpy } }).AndroidNative = {
+      openExternalUrl: openSpy,
+    };
+
+    const dueCustomer = {
+      id: 'c-1',
+      name: 'Suresh',
+      phone: '9811122233',
+      address: 'Ramgarh',
+      gstin: '',
+      totalBilledPaise: 1500000,
+      totalDuePaise: 400000,
+      nextDueDate: '2027-01-10',
+    };
+    setMemoryCache('customers_list', [dueCustomer]);
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ customers: [dueCustomer] }), { status: 200 }),
+    );
+
+    wrap(<KhataPage settings={SHOP_SETTINGS} />);
+    expect(screen.getByText('Suresh')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Remind$/i }));
+    await waitFor(() => {
+      expect(openSpy).toHaveBeenCalledWith(expect.stringContaining('https://wa.me/919811122233'));
+      expect(screen.getByText(/Opening WhatsApp reminder/i)).toBeInTheDocument();
+    });
+  });
+
+  it('RepairsPage updates repair status optimistically and triggers WhatsApp Ready Alert via cross-platform bridge', async () => {
+    const openSpy = vi.fn().mockReturnValue(true);
+    (window as unknown as { AndroidNative: { openExternalUrl: typeof openSpy } }).AndroidNative = {
+      openExternalUrl: openSpy,
+    };
+
+    const job = {
+      id: 'rep-1',
+      jobNo: 'JOB-2026-0001',
+      customerId: 'c-1',
+      customerName: 'Vikram',
+      customerPhone: '9822233344',
+      deviceBrand: 'Vivo',
+      deviceModel: 'Y20',
+      imeiOrSerial: '',
+      faultDescription: 'Display cracked',
+      estimatedCostPaise: 150000,
+      advancePaidPaise: 50000,
+      status: 'RECEIVED' as const,
+      promisedDate: '',
+      createdAt: '2026-12-25T05:00:00.000Z',
+    };
+    setMemoryCache('repairs_list', [job]);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).includes('/api/repairs/rep-1') && init?.method === 'PATCH') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ repairs: [job] }), { status: 200 });
+    });
+
+    wrap(<RepairsPage settings={SHOP_SETTINGS} />);
+    expect(screen.getByText('JOB-2026-0001')).toBeInTheDocument();
+
+    const statusSelect = screen.getByDisplayValue('RECEIVED');
+    fireEvent.change(statusSelect, { target: { value: 'READY' } });
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('READY')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /WhatsApp Ready Alert/i }));
+    await waitFor(() => {
+      expect(openSpy).toHaveBeenCalledWith(expect.stringContaining('https://wa.me/919822233344'));
+    });
+  });
+
+  it('SettingsPage switches Night theme live and saves settings with spinner & toast', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/settings') && init?.method === 'PATCH') {
+        return new Response(JSON.stringify({ settings: SHOP_SETTINGS }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ staff: [] }), { status: 200 });
+    });
+
+    const onUpdated = vi.fn();
+    wrap(<SettingsPage settings={SHOP_SETTINGS} onUpdated={onUpdated} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /^Night$/i }));
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings & Theme/i }));
+    await waitFor(() => {
+      expect(onUpdated).toHaveBeenCalledWith(SHOP_SETTINGS);
+      expect(screen.getByText(/saved/i)).toBeInTheDocument();
+    });
+  });
+
+  it('PublicBillPage shows graceful invalid-link error when token is invalid', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ error: 'Not found' }), { status: 404 }));
+    wrap(<PublicBillPage token="bad-token" />);
+    await waitFor(() => {
+      expect(screen.getByText(/invalid or no longer available/i)).toBeInTheDocument();
+    });
+  });
+});

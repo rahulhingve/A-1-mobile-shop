@@ -3,6 +3,24 @@ import type { BillTheme, PaperSize, QrMode, Role, SignMode } from '@pos/shared';
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '';
 const TOKEN_KEY = 'pos_auth_token_v1';
 
+// Global in-flight network request tracker powers the slim TopProgressBar automatically
+let activeRequests = 0;
+const networkListeners = new Set<(activeCount: number) => void>();
+
+function notifyNetworkListeners() {
+  for (const listener of networkListeners) {
+    listener(activeRequests);
+  }
+}
+
+export function subscribeNetworkActivity(listener: (activeCount: number) => void): () => void {
+  networkListeners.add(listener);
+  listener(activeRequests);
+  return () => {
+    networkListeners.delete(listener);
+  };
+}
+
 export function getAuthToken(): string | null {
   try {
     return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY);
@@ -52,17 +70,47 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers,
-    credentials: 'include',
-  });
+  activeRequests += 1;
+  notifyNetworkListeners();
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers,
+      credentials: 'include',
+    });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new ApiError(res.status, (data as { error?: string }).error || `Request failed (${res.status})`, data);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new ApiError(res.status, (data as { error?: string }).error || `Request failed (${res.status})`, data);
+    }
+    return data as T;
+  } finally {
+    activeRequests = Math.max(0, activeRequests - 1);
+    notifyNetworkListeners();
   }
-  return data as T;
+}
+
+export interface DashboardStatsDTO {
+  todaySalesPaise: number;
+  todayInvoicesCount: number;
+  todayCashPaise: number;
+  todayUpiPaise: number;
+  totalUdharOutstandingPaise: number;
+  inStockMobiles: number;
+  lowStockAccessories: number;
+  openRepairs: number;
+  pendingRemotePrints: number;
+  ownerMetrics?: {
+    totalNetProfitPaise: number;
+    stockCostValuationPaise: number;
+  };
+}
+
+export interface BootstrapResponseDTO {
+  initialized: boolean;
+  user: SessionUser | null;
+  settings: ShopSettingsDTO | null;
+  dashboard: DashboardStatsDTO | null;
 }
 
 export interface SessionUser {

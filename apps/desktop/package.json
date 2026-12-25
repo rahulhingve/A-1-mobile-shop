@@ -1,6 +1,6 @@
 {
   "name": "@pos/desktop",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.6",
   "private": true,
   "scripts": {
     "tauri": "tauri"

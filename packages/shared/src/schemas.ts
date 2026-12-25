@@ -257,6 +257,9 @@ export const ScanRelayPayloadSchema = z.object({
 // --- WhatsApp 1-Click Share Builder (Phase 1 Free Provider) ---
 export function buildWhatsAppUrl(phone10: string, message: string): string {
   const digits = phone10.replace(/\D/g, '').slice(-10);
+  if (digits.length < 10) {
+    return `https://wa.me/?text=${encodeURIComponent(message)}`;
+  }
   return `https://wa.me/91${digits}?text=${encodeURIComponent(message)}`;
 }
 

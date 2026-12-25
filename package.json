@@ -1,6 +1,6 @@
 {
   "name": "mobile-shop-pos",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.6",
   "private": true,
   "description": "Offline-first Mobile Shop POS, IMEI Inventory, GST/Cash-Memo Billing, Udhar Khata, Repair Job Cards & Live Print Queue",
   "workspaces": [
@@ -18,14 +18,18 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:security": "vitest run tests/security-leak.test.ts apps/api/src/__tests__/security-rbac.test.ts",
+    "db:migrate": "npm run db:migrate -w @pos/api",
     "verify": "npm run typecheck && npm run lint && npm run build && npm run test"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.3",
     "concurrently": "^9.1.2",
     "eslint": "^9.17.0",
     "eslint-plugin-react-hooks": "^5.1.0",
     "globals": "^15.14.0",
+    "jsdom": "^26.1.0",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.19.1",
     "vitest": "^2.1.8"

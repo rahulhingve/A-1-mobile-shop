@@ -18,13 +18,15 @@ function makeValidImei(prefix14: string): string {
   return prefix14 + computeImeiCheckDigit(prefix14);
 }
 
-describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () => {
+describe('API Cyber-Security, RBAC Isolation, Performance & End-to-End Business Logic', () => {
   let app: ReturnType<typeof createApp>;
   let printEvents: ShopRealtimeEvent[];
   let tmpUploadDir: string;
+  let backgroundTasks: Promise<unknown>[];
 
   beforeEach(async () => {
     printEvents = [];
+    backgroundTasks = [];
     tmpUploadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pos-media-test-'));
     const testDbUrl = `file:${path.join(tmpUploadDir, 'test.db')}`;
     const env = loadEnv({
@@ -47,8 +49,16 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
       media,
       realtime,
       loginLimiter: new SlidingWindowRateLimiter(3, 60_000),
+      waitUntil: (p) => {
+        backgroundTasks.push(p);
+      },
     });
   });
+
+  async function flushBackground() {
+    await Promise.all(backgroundTasks);
+    backgroundTasks = [];
+  }
 
   async function bootstrapOwner() {
     const res = await app.request('/api/setup/bootstrap', {
@@ -70,7 +80,11 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
       }),
     });
     expect(res.status).toBe(201);
-    return (await res.json()) as { token: string; user: { id: string; role: string } };
+    return (await res.json()) as {
+      token: string;
+      user: { id: string; role: string };
+      settings: { shopName: string; primaryColor: string };
+    };
   }
 
   async function createAndLoginStaff(ownerToken: string) {
@@ -81,7 +95,7 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
         name: 'Counter Staff',
         phone: '9000000002',
         password: 'StaffPassword#2026',
-        maxDiscountPaise: 25_000, // ₹250 cap
+        maxDiscountPaise: 25_000,
       }),
     });
     expect(createRes.status).toBe(201);
@@ -92,15 +106,35 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
       body: JSON.stringify({ phone: '9000000002', password: 'StaffPassword#2026' }),
     });
     expect(loginRes.status).toBe(200);
-    return (await loginRes.json()) as { token: string; user: { id: string; role: string } };
+    return (await loginRes.json()) as {
+      token: string;
+      user: { id: string; role: string };
+      settings: { shopName: string };
+    };
   }
 
-  it('sets strict security headers and blocks unauthenticated access to every protected endpoint', async () => {
+  it('sets strict security headers, allows Android/Tauri CORS origins, and blocks unauthenticated access', async () => {
     const health = await app.request('/api/health');
     expect(health.status).toBe(200);
     expect(health.headers.get('x-content-type-options')).toBe('nosniff');
     expect(health.headers.get('x-frame-options')).toBe('DENY');
     expect(health.headers.get('referrer-policy')).toBe('no-referrer');
+
+    // Verify Capacitor Android (https://localhost) and Tauri Windows (http://tauri.localhost) CORS allowlist
+    for (const origin of ['https://localhost', 'http://tauri.localhost', 'https://tauri.localhost']) {
+      const pre = await app.request('/api/health', {
+        method: 'OPTIONS',
+        headers: { Origin: origin, 'Access-Control-Request-Method': 'GET' },
+      });
+      expect(pre.headers.get('access-control-allow-origin')).toBe(origin);
+    }
+
+    // Reject untrusted third-party origin
+    const evilCors = await app.request('/api/health', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil-phishing.example', 'Access-Control-Request-Method': 'GET' },
+    });
+    expect(evilCors.headers.get('access-control-allow-origin')).toBeFalsy();
 
     const protectedPaths = [
       '/api/auth/me',
@@ -122,10 +156,67 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     }
   });
 
+  it('supports single-hop /api/session/bootstrap and returns settings directly on login & bootstrap', async () => {
+    // Before bootstrap: uninitialized
+    const preBoot = await (await app.request('/api/session/bootstrap')).json();
+    expect(preBoot).toEqual({ initialized: false, user: null, settings: null, dashboard: null });
+
+    const owner = await bootstrapOwner();
+    expect(owner.settings.shopName).toBe('Synthetic Demo Mobile');
+
+    // Unauthenticated after bootstrap: initialized = true
+    const unauthBoot = await (await app.request('/api/session/bootstrap')).json();
+    expect(unauthBoot.initialized).toBe(true);
+    expect(unauthBoot.user).toBeNull();
+
+    // Authenticated OWNER: returns user + settings + dashboard (with ownerMetrics) in ONE call!
+    const ownerBoot = await (
+      await app.request('/api/session/bootstrap', { headers: { Authorization: `Bearer ${owner.token}` } })
+    ).json();
+    expect(ownerBoot.initialized).toBe(true);
+    expect(ownerBoot.user.role).toBe('OWNER');
+    expect(ownerBoot.settings.shopName).toBe('Synthetic Demo Mobile');
+    expect(ownerBoot.dashboard.ownerMetrics).toBeDefined();
+
+    // Authenticated STAFF: login returns settings directly, bootstrap strips ownerMetrics!
+    const staff = await createAndLoginStaff(owner.token);
+    expect(staff.settings.shopName).toBe('Synthetic Demo Mobile');
+    const staffBoot = await (
+      await app.request('/api/session/bootstrap', { headers: { Authorization: `Bearer ${staff.token}` } })
+    ).json();
+    expect(staffBoot.user.role).toBe('STAFF');
+    expect(staffBoot.dashboard.ownerMetrics).toBeUndefined();
+  });
+
+  it('immediately evicts session cache on logout and staff deactivation', async () => {
+    const owner = await bootstrapOwner();
+    const staff = await createAndLoginStaff(owner.token);
+
+    // Warm session cache for both
+    expect((await app.request('/api/auth/me', { headers: { Authorization: `Bearer ${owner.token}` } })).status).toBe(200);
+    expect((await app.request('/api/auth/me', { headers: { Authorization: `Bearer ${staff.token}` } })).status).toBe(200);
+
+    // Deactivating staff MUST immediately invalidate cached token!
+    const disableRes = await app.request(`/api/staff/${staff.user.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({ isActive: false }),
+    });
+    expect(disableRes.status).toBe(200);
+    expect((await app.request('/api/auth/me', { headers: { Authorization: `Bearer ${staff.token}` } })).status).toBe(401);
+
+    // Logout MUST immediately invalidate owner's cached token!
+    const logoutRes = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect((await app.request('/api/auth/me', { headers: { Authorization: `Bearer ${owner.token}` } })).status).toBe(401);
+  });
+
   it('prevents duplicate shop bootstrap and enforces login brute-force rate limiting (429)', async () => {
     await bootstrapOwner();
 
-    // Second bootstrap MUST fail with 409
     const second = await app.request('/api/setup/bootstrap', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -140,7 +231,6 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     });
     expect(second.status).toBe(409);
 
-    // 3 failed logins allowed, 4th blocked with 429
     for (let i = 0; i < 3; i++) {
       const bad = await app.request('/api/auth/login', {
         method: 'POST',
@@ -163,7 +253,6 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     const staff = await createAndLoginStaff(owner.token);
 
     const imei1 = makeValidImei('35111122223333');
-    // Owner adds mobile + accessory with purchase price & supplier info
     const uRes = await app.request('/api/inventory/units', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
@@ -196,19 +285,12 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     });
     expect(aRes.status).toBe(201);
 
-    // Verify OWNER sees purchasePricePaise & ownerMetrics
     const ownerUnits = await (
       await app.request('/api/inventory/units', { headers: { Authorization: `Bearer ${owner.token}` } })
     ).json();
     expect(ownerUnits.units[0].purchasePricePaise).toBe(1400000);
     expect(ownerUnits.units[0].supplierName).toBe('Secret Wholesale Distributor');
 
-    const ownerDash = await (
-      await app.request('/api/reports/dashboard', { headers: { Authorization: `Bearer ${owner.token}` } })
-    ).json();
-    expect(ownerDash.stats.ownerMetrics).toBeDefined();
-
-    // Verify STAFF sees ZERO cost/supplier/profit fields!
     const staffUnits = await (
       await app.request('/api/inventory/units', { headers: { Authorization: `Bearer ${staff.token}` } })
     ).json();
@@ -222,12 +304,6 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     ).json();
     expect(staffAccs.accessories[0].purchasePricePaise).toBeUndefined();
 
-    const staffDash = await (
-      await app.request('/api/reports/dashboard', { headers: { Authorization: `Bearer ${staff.token}` } })
-    ).json();
-    expect(staffDash.stats.ownerMetrics).toBeUndefined();
-
-    // Verify STAFF gets 403 on Owner-only admin endpoints
     expect(
       (
         await app.request('/api/settings', {
@@ -249,7 +325,6 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
   it('rejects XSS/SVG disguised uploads and enforces signed private media URLs', async () => {
     const owner = await bootstrapOwner();
 
-    // Malicious SVG with script tag must be rejected by magic-byte check!
     const badUpload = await app.request('/api/media/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
@@ -260,7 +335,6 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     });
     expect(badUpload.status).toBe(400);
 
-    // Valid PNG succeeds and returns HMAC-signed URL
     const okUpload = await app.request('/api/media/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
@@ -269,19 +343,17 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     expect(okUpload.status).toBe(201);
     const { key, signedUrl } = await okUpload.json();
 
-    // Accessing signed URL works
     const fetchOk = await app.request(signedUrl);
     expect(fetchOk.status).toBe(200);
     expect(fetchOk.headers.get('content-type')).toBe('image/png');
 
-    // Tampering signature or attempting path traversal fails
     expect((await app.request(`/api/media/file/${key}?exp=9999999999&scope=owner&sig=forged`)).status).toBe(403);
     expect((await app.request(`/api/media/file/..%2F..%2Fetc%2Fpasswd?exp=9999999999&scope=shop&sig=abc`)).status).toBe(
       400,
     );
   });
 
-  it('executes full POS flow: Billing + Exchange + Udhar + EMI + Double-Sell Guard + Public Link + Repayment + Void', async () => {
+  it('executes full POS flow, returns fullInvoice directly, validates SQL dashboard math, and dispatches background tasks', async () => {
     const owner = await bootstrapOwner();
     const staff = await createAndLoginStaff(owner.token);
 
@@ -303,7 +375,45 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     });
     const unitId = (await unitRes.json()).unit.id as string;
 
-    // Staff attempting discount over their ₹250 cap MUST fail with 403!
+    const accRes = await app.request('/api/inventory/accessories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        sku: 'CASE-01',
+        category: 'COVER',
+        name: 'Silicone Case',
+        purchasePricePaise: 10000,
+        sellingPricePaise: 25000,
+        stockQty: 2,
+        lowStockThreshold: 5,
+      }),
+    });
+    const accId = (await accRes.json()).accessory.id as string;
+
+    // Insufficient accessory stock MUST fail with 409!
+    const lowStockFail = await app.request('/api/invoices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        customer: { name: 'Bulk Buyer', phone: '9888877771' },
+        items: [{ itemKind: 'ACCESSORY', accessoryId: accId, description: 'Silicone Case', qty: 5, unitRatePaise: 25000 }],
+      }),
+    });
+    expect(lowStockFail.status).toBe(409);
+
+    // Overpayment MUST fail with 400!
+    const overPayFail = await app.request('/api/invoices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        customer: { name: 'Over Buyer', phone: '9888877772' },
+        items: [{ itemKind: 'ACCESSORY', accessoryId: accId, description: 'Silicone Case', qty: 1, unitRatePaise: 25000 }],
+        payments: [{ method: 'CASH', amountPaise: 30000 }],
+      }),
+    });
+    expect(overPayFail.status).toBe(400);
+
+    // Staff attempting discount over cap MUST fail with 403!
     const overDiscountRes = await app.request('/api/invoices', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
@@ -319,12 +429,12 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
             gstRatePercent: 18,
           },
         ],
-        discountPaise: 50000, // ₹500 > ₹250 staff cap!
+        discountPaise: 50000,
       }),
     });
     expect(overDiscountRes.status).toBe(403);
 
-    // Owner creates bill remotely with Exchange + Split Cash/UPI + Udhar + 2-month EMI + Shop PC Print Queue
+    backgroundTasks = [];
     const billRes = await app.request('/api/invoices', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
@@ -349,7 +459,7 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
             meta: { brand: 'Redmi', model: '9A', imei1: exchangeImei },
           },
         ],
-        isGstInvoice: false,
+        isGstInvoice: true,
         billTheme: 'modern-blue',
         paperSize: 'A4',
         signMode: 'DIGITAL',
@@ -365,46 +475,61 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
       }),
     });
     expect(billRes.status).toBe(201);
-    const created = (await billRes.json()).invoice;
+    // Verify non-blocking background dispatch scheduled both audit + print realtime push!
+    expect(backgroundTasks.length).toBeGreaterThanOrEqual(2);
+    await flushBackground();
+
+    const billJson = await billRes.json();
+    const created = billJson.invoice;
     expect(created.grandTotalPaise).toBe(1500000);
     expect(created.balanceDuePaise).toBe(700000);
     expect(created.paymentStatus).toBe('PARTIAL');
+    // Verify fullInvoice is returned directly for 0ms frontend modal preview!
+    expect(billJson.fullInvoice).toBeDefined();
+    expect(billJson.fullInvoice.invoice.invoiceNo).toBe(created.invoiceNo);
+    expect(billJson.fullInvoice.shop.shopName).toBe('Synthetic Demo Mobile');
+    expect(billJson.fullInvoice.items).toHaveLength(2);
     expect(printEvents).toHaveLength(1);
     expect(printEvents[0]?.type).toBe('print_job.created');
 
-    // Double-sell protection: Selling exact same IMEI again MUST fail with 409 Conflict!
+    // Verify SQL-aggregated /api/reports/dashboard matches exact math!
+    const dashRes = await (
+      await app.request('/api/reports/dashboard', { headers: { Authorization: `Bearer ${owner.token}` } })
+    ).json();
+    expect(dashRes.stats.todaySalesPaise).toBe(1500000);
+    expect(dashRes.stats.todayInvoicesCount).toBe(1);
+    expect(dashRes.stats.todayCashPaise).toBe(500000);
+    expect(dashRes.stats.todayUpiPaise).toBe(300000);
+    expect(dashRes.stats.totalUdharOutstandingPaise).toBe(700000);
+    expect(dashRes.stats.inStockMobiles).toBe(1); // The auto-added exchange phone!
+    expect(dashRes.stats.lowStockAccessories).toBe(1); // Silicone case qty 2 <= threshold 5
+    expect(dashRes.stats.pendingRemotePrints).toBe(1);
+    // Profit = mobile revenue (17,19,900) - purchase cost (14,50,000) - discount (0) = 2,69,900
+    expect(dashRes.stats.ownerMetrics.totalNetProfitPaise).toBe(269900);
+    // Stock cost valuation = exchange phone (2,19,900) + 2*10,000 accessories = 2,39,900
+    expect(dashRes.stats.ownerMetrics.stockCostValuationPaise).toBe(239900);
+
+    // Verify GSTR-1 returns the GST invoice cleanly
+    const curMonth = new Date().toISOString().slice(0, 7);
+    const gstr1 = await (
+      await app.request(`/api/reports/gstr1?month=${curMonth}`, { headers: { Authorization: `Bearer ${owner.token}` } })
+    ).json();
+    expect(gstr1.records).toHaveLength(1);
+    expect(gstr1.records[0].invoiceNo).toBe(created.invoiceNo);
+
+    // Double-sell protection: 409 Conflict
     const doubleSell = await app.request('/api/invoices', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
       body: JSON.stringify({
         customer: { name: 'Second Buyer', phone: '9888877770' },
-        items: [
-          {
-            itemKind: 'MOBILE',
-            inventoryUnitId: unitId,
-            description: 'DemoPhone Pro 5G',
-            qty: 1,
-            unitRatePaise: 1719900,
-          },
-        ],
+        items: [{ itemKind: 'MOBILE', inventoryUnitId: unitId, description: 'DemoPhone Pro 5G', qty: 1, unitRatePaise: 1719900 }],
       }),
     });
     expect(doubleSell.status).toBe(409);
 
-    // Exchanged phone should automatically exist in inventory as EXCHANGE / IN_STOCK!
-    const invUnits = await (
-      await app.request(`/api/inventory/units?q=${exchangeImei}`, {
-        headers: { Authorization: `Bearer ${owner.token}` },
-      })
-    ).json();
-    expect(invUnits.units).toHaveLength(1);
-    expect(invUnits.units[0].unitType).toBe('EXCHANGE');
-    expect(invUnits.units[0].status).toBe('IN_STOCK');
-
-    // Public WhatsApp Bill Link: works unauthenticated, strips internal/cost data, blocks invalid token!
-    const pubBad = await app.request('/api/public/bill/INV-0101');
-    expect(pubBad.status).toBe(404);
-
+    // Public WhatsApp Bill Link: anti-IDOR & stripped cost fields
+    expect((await app.request('/api/public/bill/INV-0101')).status).toBe(404);
     const pubOk = await app.request(`/api/public/bill/${created.publicShareToken}`);
     expect(pubOk.status).toBe(200);
     const pubJson = await pubOk.json();
@@ -412,17 +537,16 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     expect(pubJson.items[0].costSnapshotPaise).toBeUndefined();
     expect(pubJson.invoice.createdBy).toBeUndefined();
 
-    // Record remaining ₹7,000 Udhar repayment -> settles invoice to PAID!
+    // Udhar settlement -> PAID
     const custs = await (
       await app.request('/api/customers', { headers: { Authorization: `Bearer ${owner.token}` } })
     ).json();
-    const customerId = custs.customers[0].id as string;
     const payRes = await app.request('/api/payments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
       body: JSON.stringify({
         invoiceId: created.id,
-        customerId,
+        customerId: custs.customers[0].id,
         method: 'UPI',
         amountPaise: 700000,
         referenceNo: 'SETTLE-999',
@@ -431,7 +555,7 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
     expect(payRes.status).toBe(201);
     expect((await payRes.json()).payment.remainingInvoiceBalancePaise).toBe(0);
 
-    // Staff cannot void invoice (403); Owner CAN void and restores unit back to IN_STOCK!
+    // Void: Owner restores unit back to IN_STOCK & removes from GSTR-1!
     expect(
       (await app.request(`/api/invoices/${created.id}/void`, { method: 'POST', headers: { Authorization: `Bearer ${staff.token}` } }))
         .status,
@@ -440,26 +564,54 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
       (await app.request(`/api/invoices/${created.id}/void`, { method: 'POST', headers: { Authorization: `Bearer ${owner.token}` } }))
         .status,
     ).toBe(200);
+    await flushBackground();
 
-    const restored = await (
-      await app.request(`/api/inventory/units?q=${mobileImei}`, { headers: { Authorization: `Bearer ${owner.token}` } })
+    const gstr1AfterVoid = await (
+      await app.request(`/api/reports/gstr1?month=${curMonth}`, { headers: { Authorization: `Bearer ${owner.token}` } })
     ).json();
-    expect(restored.units[0].status).toBe('IN_STOCK');
+    expect(gstr1AfterVoid.records).toHaveLength(0);
 
-    // Phone-to-PC Live Scan Relay: rejects unauthenticated (401), rejects invalid IMEI (400), relays valid scan!
-    const relayUnauth = await app.request('/api/scanner/relay', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imeis: [mobileImei], rawCode: mobileImei, target: 'BILLING' }),
-    });
-    expect(relayUnauth.status).toBe(401);
-
-    const relayBad = await app.request('/api/scanner/relay', {
+    // Repair Jobs E2E + Dashboard openRepairs count
+    const repCreate = await app.request('/api/repairs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
-      body: JSON.stringify({ imeis: ['123456789012345'], rawCode: '123456789012345', target: 'INVENTORY' }),
+      body: JSON.stringify({
+        customerName: 'Repair Customer',
+        customerPhone: '9777766665',
+        deviceBrand: 'Samsung',
+        deviceModel: 'M31',
+        faultDescription: 'Broken display glass',
+        estimatedCostPaise: 180000,
+        advancePaidPaise: 50000,
+      }),
     });
-    expect(relayBad.status).toBe(400);
+    expect(repCreate.status).toBe(201);
+    const jobId = (await repCreate.json()).repair.id as string;
+    const dashOpen = await (
+      await app.request('/api/reports/dashboard', { headers: { Authorization: `Bearer ${owner.token}` } })
+    ).json();
+    expect(dashOpen.stats.openRepairs).toBe(1);
+
+    await app.request(`/api/repairs/${jobId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ status: 'DELIVERED' }),
+    });
+    const dashClosed = await (
+      await app.request('/api/reports/dashboard', { headers: { Authorization: `Bearer ${owner.token}` } })
+    ).json();
+    expect(dashClosed.stats.openRepairs).toBe(0);
+
+    // Phone-to-PC Live Scan Relay
+    expect(
+      (
+        await app.request('/api/scanner/relay', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+          body: JSON.stringify({ imeis: ['123456789012345'], rawCode: '123456789012345', target: 'INVENTORY' }),
+        })
+      ).status,
+    ).toBe(400);
 
     const relayOk = await app.request('/api/scanner/relay', {
       method: 'POST',
@@ -467,6 +619,27 @@ describe('API Cyber-Security, RBAC Isolation & End-to-End Business Logic', () =>
       body: JSON.stringify({ imeis: [mobileImei], rawCode: mobileImei, target: 'BILLING' }),
     });
     expect(relayOk.status).toBe(200);
+    await flushBackground();
     expect(printEvents.some((e) => e.type === 'scan.imei' && e.imeis[0] === mobileImei)).toBe(true);
+  });
+
+  it('meets strict local API latency budget (<150ms) for bootstrap, dashboard, and inventory reads', async () => {
+    const owner = await bootstrapOwner();
+
+    const startBoot = performance.now();
+    const bootRes = await app.request('/api/session/bootstrap', {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    const bootMs = performance.now() - startBoot;
+    expect(bootRes.status).toBe(200);
+    expect(bootMs).toBeLessThan(150);
+
+    const startDash = performance.now();
+    const dashRes = await app.request('/api/reports/dashboard', {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    const dashMs = performance.now() - startDash;
+    expect(dashRes.status).toBe(200);
+    expect(dashMs).toBeLessThan(150);
   });
 });

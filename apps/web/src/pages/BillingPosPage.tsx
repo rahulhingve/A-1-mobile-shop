@@ -12,13 +12,16 @@ import {
 } from '@pos/shared';
 import { ArrowLeftRight, Plus, Printer, Receipt, ScanBarcode, Search, Trash2, WifiOff } from 'lucide-react';
 import { CameraBarcodeScanner } from '../components/CameraBarcodeScanner';
+import { ActionButton, useToast } from '../components/UiPrimitives';
 import {
   apiFetch,
   type AccessoryDTO,
+  type InvoiceFullDTO,
   type MobileUnitDTO,
   type ShopSettingsDTO,
 } from '../lib/api';
-import { loadOfflineCache, queueOfflineInvoice } from '../lib/offline';
+import { getMemoryCache, readSwrCache, writeSwrCache } from '../lib/cache';
+import { queueOfflineInvoice } from '../lib/offline';
 
 interface CartLine {
   key: string;
@@ -45,13 +48,26 @@ interface Props {
   settings: ShopSettingsDTO;
   online: boolean;
   relayedScan?: { imeis: string[]; serialNo: string | null; rawCode: string; scannedByName: string; seq: number } | null;
-  onInvoiceCreated: (invoiceId: string) => void;
+  onInvoiceCreated: (invoiceId: string, fullInvoice?: InvoiceFullDTO) => void;
   onOutboxChanged: () => void;
 }
 
+const INPUT_SM =
+  'rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-500';
+const INPUT_XS =
+  'rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-500';
+
 export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan, onInvoiceCreated, onOutboxChanged }) => {
-  const [units, setUnits] = useState<MobileUnitDTO[]>([]);
-  const [accessories, setAccessories] = useState<AccessoryDTO[]>([]);
+  const toast = useToast();
+  const [units, setUnits] = useState<MobileUnitDTO[]>(
+    () => (getMemoryCache<MobileUnitDTO[]>('inventory_units') ?? []).filter((u) => u.status === 'IN_STOCK'),
+  );
+  const [accessories, setAccessories] = useState<AccessoryDTO[]>(
+    () => (getMemoryCache<AccessoryDTO[]>('inventory_accessories') ?? []).filter((a) => a.stockQty > 0),
+  );
+  const [loadingStock, setLoadingStock] = useState(
+    () => !getMemoryCache<MobileUnitDTO[]>('inventory_units'),
+  );
   const [stockSearch, setStockSearch] = useState('');
   const [cart, setCart] = useState<CartLine[]>([]);
 
@@ -78,7 +94,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
   const [enableEmi, setEnableEmi] = useState(false);
   const [emiMonths, setEmiMonths] = useState('3');
 
-  // Per-Bill Customizable Toggles (initialized from Manish's Shop Settings defaults!)
+  // Per-Bill Customizable Toggles
   const [isGstInvoice, setIsGstInvoice] = useState(settings.defaultGstEnabled);
   const [gstMode, setGstMode] = useState<'INCLUSIVE' | 'EXCLUSIVE'>(settings.defaultGstMode);
   const [billTheme, setBillTheme] = useState<BillTheme>(settings.defaultTheme);
@@ -94,22 +110,37 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
   const [scannerMode, setScannerMode] = useState<'CART' | 'EXCHANGE' | null>(null);
 
   useEffect(() => {
+    let active = true;
     async function load() {
+      const [cu, ca] = await Promise.all([
+        readSwrCache<MobileUnitDTO[]>('inventory_units'),
+        readSwrCache<AccessoryDTO[]>('inventory_accessories'),
+      ]);
+      if (active) {
+        if (cu) setUnits(cu.filter((u) => u.status === 'IN_STOCK'));
+        if (ca) setAccessories(ca.filter((a) => a.stockQty > 0));
+        if (cu || ca) setLoadingStock(false);
+      }
       try {
         const [uRes, aRes] = await Promise.all([
           apiFetch<{ units: MobileUnitDTO[] }>('/api/inventory/units?status=IN_STOCK'),
           apiFetch<{ accessories: AccessoryDTO[] }>('/api/inventory/accessories'),
         ]);
-        setUnits(uRes.units);
-        setAccessories(aRes.accessories.filter((a) => a.stockQty > 0));
+        if (active) {
+          setUnits(uRes.units);
+          setAccessories(aRes.accessories.filter((a) => a.stockQty > 0));
+          writeSwrCache('inventory_accessories', aRes.accessories);
+        }
       } catch {
-        const cu = await loadOfflineCache<MobileUnitDTO[]>('inventory_units');
-        const ca = await loadOfflineCache<AccessoryDTO[]>('inventory_accessories');
-        if (cu) setUnits(cu.filter((u) => u.status === 'IN_STOCK'));
-        if (ca) setAccessories(ca.filter((a) => a.stockQty > 0));
+        // Already hydrated from offline cache above
+      } finally {
+        if (active) setLoadingStock(false);
       }
     }
     void load();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const paidTotalPaise =
@@ -140,7 +171,6 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
   const handleScannedItemForCart = React.useCallback(
     (scan: ParsedBoxScan, sourceNote?: string) => {
       setError('');
-      // 1. Match in-stock mobile by IMEI 1 or IMEI 2
       if (scan.imeis.length > 0) {
         const matchedUnit = units.find(
           (u) => scan.imeis.includes(u.imei1) || (u.imei2 && scan.imeis.includes(u.imei2)),
@@ -175,8 +205,8 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               },
             ];
           });
-          setOfflineBanner(
-            `Added ${matchedUnit.brand} ${matchedUnit.model} (IMEI: ${matchedUnit.imei1}) to bill${sourceNote ? ` via ${sourceNote}` : ''}.`,
+          toast.success(
+            `Added ${matchedUnit.brand} ${matchedUnit.model} to bill${sourceNote ? ` via ${sourceNote}` : ''}.`,
           );
           return;
         }
@@ -184,7 +214,6 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
         return;
       }
 
-      // 2. Otherwise match accessory by exact SKU
       const cleanSku = scan.rawCode.trim().toLowerCase();
       const matchedAcc = accessories.find((a) => a.sku.toLowerCase() === cleanSku);
       if (matchedAcc) {
@@ -207,17 +236,16 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
             },
           ];
         });
-        setOfflineBanner(`Added accessory ${matchedAcc.name} to bill.`);
+        toast.success(`Added accessory ${matchedAcc.name} to bill.`);
         return;
       }
 
       setStockSearch(scan.rawCode);
       setError(`No exact stock match for "${scan.rawCode}". Showing search results below.`);
     },
-    [units, accessories],
+    [units, accessories, toast],
   );
 
-  // Auto-add scanned box when sent remotely from Phone-to-PC scan relay!
   useEffect(() => {
     if (!relayedScan) return;
     handleScannedItemForCart(
@@ -309,6 +337,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
 
   async function handleCreateBill(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setError('');
     setOfflineBanner('');
     if (cart.length === 0) {
@@ -370,14 +399,22 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
         const offNo = await queueOfflineInvoice(payload);
         onOutboxChanged();
         setOfflineBanner(`Saved offline as ${offNo}. Will sync automatically when internet returns.`);
+        toast.info(`Offline bill ${offNo} queued.`);
         setCart([]);
         return;
       }
 
-      const res = await apiFetch<{ invoice: { id: string } }>('/api/invoices', {
+      const res = await apiFetch<{ invoice: { id: string; invoiceNo: string }; fullInvoice?: InvoiceFullDTO }>('/api/invoices', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
+
+      // Remove sold mobile units immediately from local SWR cache
+      const soldUnitIds = new Set(cart.map((c) => c.inventoryUnitId).filter(Boolean));
+      if (soldUnitIds.size > 0) {
+        setUnits((prev) => prev.filter((u) => !soldUnitIds.has(u.id)));
+      }
+
       setCart([]);
       setCustName('');
       setCustPhone('');
@@ -385,7 +422,8 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
       setCashRupees('');
       setUpiRupees('');
       setCardRupees('');
-      onInvoiceCreated(res.invoice.id);
+      toast.success(`Bill ${res.invoice.invoiceNo} generated!`);
+      onInvoiceCreated(res.invoice.id, res.fullInvoice);
     } catch (err) {
       if (err instanceof TypeError && err.message.toLowerCase().includes('fetch')) {
         const offNo = await queueOfflineInvoice(payload);
@@ -408,10 +446,10 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
             u.brand.toLowerCase().includes(q) ||
             u.model.toLowerCase().includes(q),
         )
-        .slice(0, 5)
+        .slice(0, 6)
     : units.slice(0, 4);
   const matchedAccs = q
-    ? accessories.filter((a) => a.name.toLowerCase().includes(q) || a.sku.toLowerCase().includes(q)).slice(0, 5)
+    ? accessories.filter((a) => a.name.toLowerCase().includes(q) || a.sku.toLowerCase().includes(q)).slice(0, 6)
     : accessories.slice(0, 4);
 
   return (
@@ -420,35 +458,41 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
       <div className="space-y-4 lg:col-span-7">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-xl font-bold tracking-tight text-slate-950">Create Sale Bill</h2>
-            <p className="text-xs text-slate-500">Fast counter billing with IMEI selection, exchange credit &amp; Udhar.</p>
+            <h2 className="text-xl font-bold tracking-tight text-slate-950 dark:text-white">Create Sale Bill</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Fast counter billing with IMEI selection, exchange credit &amp; Udhar.
+            </p>
           </div>
           {!online && (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-800">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
               <WifiOff className="h-3.5 w-3.5" /> Offline Mode
             </span>
           )}
         </div>
 
         {error && (
-          <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-medium text-rose-700">{error}</div>
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/60 dark:text-rose-300">
+            {error}
+          </div>
         )}
         {offlineBanner && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900">
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/60 dark:text-amber-200">
             {offlineBanner}
           </div>
         )}
 
         {/* Customer Box */}
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-500">1. Customer Details</div>
+        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <div className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            1. Customer Details
+          </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <input
               required
               value={custName}
               onChange={(e) => setCustName(e.target.value)}
               placeholder="Customer Name *"
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+              className={INPUT_SM}
             />
             <input
               required
@@ -456,32 +500,34 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               value={custPhone}
               onChange={(e) => setCustPhone(e.target.value)}
               placeholder="10-Digit Mobile Number *"
-              className="rounded-lg border border-slate-300 px-3 py-2 font-mono-num text-sm focus:border-blue-600 focus:outline-none"
+              className={`${INPUT_SM} font-mono-num`}
             />
             <input
               value={custAddress}
               onChange={(e) => setCustAddress(e.target.value)}
               placeholder="Village / Town / Address"
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+              className={INPUT_SM}
             />
             <input
               value={custGstin}
               onChange={(e) => setCustGstin(e.target.value.toUpperCase())}
               placeholder="Buyer GSTIN (Optional, for B2B)"
-              className="rounded-lg border border-slate-300 px-3 py-2 font-mono-num text-sm focus:border-blue-600 focus:outline-none"
+              className={`${INPUT_SM} font-mono-num`}
             />
           </div>
         </div>
 
         {/* Stock Search & Quick Pick */}
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
           <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-bold uppercase tracking-wider text-slate-500">2. Add Mobiles or Accessories</div>
-            <div className="flex items-center gap-1.5">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              2. Add Mobiles or Accessories
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setScannerMode('CART')}
-                className="btn-brand inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold"
+                className="btn-brand inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold"
               >
                 <ScanBarcode className="h-3.5 w-3.5" />
                 Scan Box Barcode / QR
@@ -489,7 +535,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               <button
                 type="button"
                 onClick={() => setShowExchange((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
               >
                 <ArrowLeftRight className="h-3.5 w-3.5" />
                 Old Phone Exchange
@@ -503,64 +549,80 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               value={stockSearch}
               onChange={(e) => setStockSearch(e.target.value)}
               placeholder="Search in-stock mobile by IMEI, brand, model, or accessory name..."
-              className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm focus:border-blue-600 focus:outline-none"
+              className={`${INPUT_SM} w-full pl-9`}
             />
           </div>
 
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            {matchedUnits.map((u) => (
-              <button
-                key={u.id}
-                type="button"
-                onClick={() => addMobileToCart(u)}
-                className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-left transition hover:border-blue-400 hover:bg-blue-50/40"
-              >
-                <div className="min-w-0 pr-2">
-                  <div className="truncate text-xs font-bold text-slate-900">
-                    {u.brand} {u.model}
+          {loadingStock && matchedUnits.length === 0 && matchedAccs.length === 0 ? (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {[1, 2, 3, 4].map((i) => (
+                <div key={i} className="h-14 animate-pulse rounded-lg bg-slate-100 dark:bg-slate-800/70" />
+              ))}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {matchedUnits.map((u) => (
+                <button
+                  key={u.id}
+                  type="button"
+                  onClick={() => addMobileToCart(u)}
+                  className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-left transition hover:border-blue-400 hover:bg-blue-50/40 dark:border-slate-700/80 dark:bg-slate-900/50 dark:hover:border-blue-500/60 dark:hover:bg-slate-800"
+                >
+                  <div className="min-w-0 pr-2">
+                    <div className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">
+                      {u.brand} {u.model}
+                    </div>
+                    <div className="truncate font-mono-num text-[10.5px] text-slate-500 dark:text-slate-400">
+                      IMEI: {u.imei1}
+                    </div>
                   </div>
-                  <div className="truncate font-mono-num text-[10.5px] text-slate-500">IMEI: {u.imei1}</div>
-                </div>
-                <div className="shrink-0 text-right">
-                  <div className="font-mono-num text-xs font-bold text-slate-950">{formatINR(u.sellingPricePaise)}</div>
-                  <span className="text-[10px] font-semibold text-blue-700">+ Add</span>
-                </div>
-              </button>
-            ))}
-            {matchedAccs.map((a) => (
-              <button
-                key={a.id}
-                type="button"
-                onClick={() => addAccessoryToCart(a)}
-                className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-left transition hover:border-blue-400 hover:bg-blue-50/40"
-              >
-                <div className="min-w-0 pr-2">
-                  <div className="truncate text-xs font-bold text-slate-900">{a.name}</div>
-                  <div className="text-[10.5px] text-slate-500">Stock: {a.stockQty}</div>
-                </div>
-                <div className="shrink-0 text-right">
-                  <div className="font-mono-num text-xs font-bold text-slate-950">{formatINR(a.sellingPricePaise)}</div>
-                  <span className="text-[10px] font-semibold text-blue-700">+ Add</span>
-                </div>
-              </button>
-            ))}
-          </div>
+                  <div className="shrink-0 text-right">
+                    <div className="font-mono-num text-xs font-bold text-slate-950 dark:text-white">
+                      {formatINR(u.sellingPricePaise)}
+                    </div>
+                    <span className="text-[10px] font-semibold text-blue-700 dark:text-blue-400">+ Add</span>
+                  </div>
+                </button>
+              ))}
+              {matchedAccs.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => addAccessoryToCart(a)}
+                  className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-left transition hover:border-blue-400 hover:bg-blue-50/40 dark:border-slate-700/80 dark:bg-slate-900/50 dark:hover:border-blue-500/60 dark:hover:bg-slate-800"
+                >
+                  <div className="min-w-0 pr-2">
+                    <div className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">{a.name}</div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Stock: {a.stockQty}</div>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <div className="font-mono-num text-xs font-bold text-slate-950 dark:text-white">
+                      {formatINR(a.sellingPricePaise)}
+                    </div>
+                    <span className="text-[10px] font-semibold text-blue-700 dark:text-blue-400">+ Add</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
 
           {showExchange && (
-            <div className="mt-3 space-y-2.5 rounded-lg border border-emerald-200 bg-emerald-50/60 p-3">
-              <div className="text-xs font-bold text-emerald-900">Old Phone Exchange Credit (Auto-adds to Second-Hand Stock)</div>
-              <div className="grid grid-cols-2 gap-2">
+            <div className="mt-3 space-y-2.5 rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 dark:border-emerald-500/30 dark:bg-emerald-950/40">
+              <div className="text-xs font-bold text-emerald-900 dark:text-emerald-200">
+                Old Phone Exchange Credit (Auto-adds to Second-Hand Stock)
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <input
                   value={exBrand}
                   onChange={(e) => setExBrand(e.target.value)}
                   placeholder="Old Brand (e.g. Redmi)"
-                  className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  className={INPUT_XS}
                 />
                 <input
                   value={exModel}
                   onChange={(e) => setExModel(e.target.value)}
                   placeholder="Old Model (e.g. 9A 2/32) *"
-                  className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  className={INPUT_XS}
                 />
                 <div className="flex gap-1">
                   <input
@@ -568,13 +630,13 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                     value={exImei}
                     onChange={(e) => setExImei(e.target.value.replace(/\D/g, ''))}
                     placeholder="Old IMEI (15 digits, optional)"
-                    className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono-num text-xs"
+                    className={`${INPUT_XS} w-full font-mono-num`}
                   />
                   <button
                     type="button"
                     onClick={() => setScannerMode('EXCHANGE')}
                     title="Scan old phone IMEI via camera"
-                    className="rounded border border-slate-300 bg-white px-2 text-slate-700 hover:bg-slate-100"
+                    className="rounded-lg border border-slate-300 bg-white px-2 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                   >
                     <ScanBarcode className="h-3.5 w-3.5" />
                   </button>
@@ -585,13 +647,13 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                   value={exValueRupees}
                   onChange={(e) => setExValueRupees(e.target.value)}
                   placeholder="Exchange Value (₹) *"
-                  className="rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono-num text-xs"
+                  className={`${INPUT_XS} font-mono-num`}
                 />
               </div>
               <button
                 type="button"
                 onClick={addExchangeLine}
-                className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800"
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500"
               >
                 <Plus className="h-3.5 w-3.5" /> Apply Exchange Deduction
               </button>
@@ -600,27 +662,29 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
         </div>
 
         {/* Cart Items Table */}
-        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-          <div className="border-b border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-slate-600">
+        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
+          <div className="border-b border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-slate-600 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
             3. Bill Items ({cart.length})
           </div>
           {cart.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-400">
+            <div className="p-8 text-center text-xs text-slate-400 dark:text-slate-500">
               Select a mobile or accessory above to add it to this bill.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100">
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {cart.map((item) => (
                 <div
                   key={item.key}
                   className={`flex items-center justify-between gap-3 px-4 py-3 ${
-                    item.itemKind === 'EXCHANGE_CREDIT' ? 'bg-emerald-50/50' : ''
+                    item.itemKind === 'EXCHANGE_CREDIT' ? 'bg-emerald-50/50 dark:bg-emerald-950/30' : ''
                   }`}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-xs font-bold text-slate-900">{item.description}</div>
+                    <div className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">{item.description}</div>
                     {item.meta?.imei1 && (
-                      <div className="font-mono-num text-[10.5px] text-slate-500">IMEI: {item.meta.imei1}</div>
+                      <div className="font-mono-num text-[10.5px] text-slate-500 dark:text-slate-400">
+                        IMEI: {item.meta.imei1}
+                      </div>
                     )}
                   </div>
                   <div className="flex items-center gap-3">
@@ -634,11 +698,13 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                           prev.map((c) => (c.key === item.key ? { ...c, qty: Math.max(1, Number(e.target.value) || 1) } : c)),
                         )
                       }
-                      className="w-14 rounded border border-slate-300 px-2 py-1 text-center font-mono-num text-xs disabled:bg-slate-100"
+                      className="w-14 rounded border border-slate-300 bg-white px-2 py-1 text-center font-mono-num text-xs disabled:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:disabled:bg-slate-800"
                     />
                     <div
                       className={`min-w-24 text-right font-mono-num text-xs font-bold ${
-                        item.itemKind === 'EXCHANGE_CREDIT' ? 'text-emerald-700' : 'text-slate-950'
+                        item.itemKind === 'EXCHANGE_CREDIT'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-950 dark:text-white'
                       }`}
                     >
                       {item.itemKind === 'EXCHANGE_CREDIT' ? '-' : ''}
@@ -647,7 +713,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                     <button
                       type="button"
                       onClick={() => setCart((prev) => prev.filter((c) => c.key !== item.key))}
-                      className="text-slate-400 hover:text-rose-600"
+                      className="text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
@@ -661,10 +727,12 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
 
       {/* RIGHT PANE: Sticky Totals + Split Payment + Per-Bill Custom Toggles */}
       <div className="space-y-4 lg:col-span-5">
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#111827]">
           <div className="mb-3 flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Bill Summary &amp; Toggles</span>
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Bill Summary &amp; Toggles
+            </span>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
               <input
                 type="checkbox"
                 checked={isGstInvoice}
@@ -676,9 +744,11 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
           </div>
 
           {/* Per-Bill Appearance & Print Toggles */}
-          <div className="mb-4 grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+          <div className="mb-4 grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-900/70">
             <div>
-              <label className="mb-0.5 block text-[10.5px] font-semibold text-slate-500">Bill Theme</label>
+              <label className="mb-0.5 block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">
+                Bill Theme
+              </label>
               <select
                 value={billTheme}
                 onChange={(e) => {
@@ -686,7 +756,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                   setBillTheme(t);
                   if (t === 'compact-a5') setPaperSize('A5');
                 }}
-                className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium"
+                className={`${INPUT_XS} w-full font-medium`}
               >
                 <option value="modern-blue">Modern Tech (Color)</option>
                 <option value="royal-gold">Royal Black &amp; Gold</option>
@@ -695,12 +765,14 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               </select>
             </div>
             <div>
-              <label className="mb-0.5 block text-[10.5px] font-semibold text-slate-500">Paper &amp; Sign</label>
+              <label className="mb-0.5 block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">
+                Paper &amp; Sign
+              </label>
               <div className="flex gap-1">
                 <select
                   value={paperSize}
                   onChange={(e) => setPaperSize(e.target.value as PaperSize)}
-                  className="w-1/2 rounded border border-slate-300 bg-white px-1.5 py-1 text-xs"
+                  className={`${INPUT_XS} w-1/2 px-1.5`}
                 >
                   <option value="A4">A4</option>
                   <option value="A5">A5</option>
@@ -708,7 +780,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                 <select
                   value={signMode}
                   onChange={(e) => setSignMode(e.target.value as SignMode)}
-                  className="w-1/2 rounded border border-slate-300 bg-white px-1.5 py-1 text-xs"
+                  className={`${INPUT_XS} w-1/2 px-1.5`}
                 >
                   <option value="DIGITAL">Digital Sign</option>
                   <option value="MANUAL">Manual Sign</option>
@@ -716,11 +788,13 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               </div>
             </div>
             <div>
-              <label className="mb-0.5 block text-[10.5px] font-semibold text-slate-500">UPI QR Code</label>
+              <label className="mb-0.5 block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">
+                UPI QR Code
+              </label>
               <select
                 value={qrMode}
                 onChange={(e) => setQrMode(e.target.value as QrMode)}
-                className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                className={`${INPUT_XS} w-full`}
               >
                 <option value="DYNAMIC_BALANCE">Dynamic Balance QR</option>
                 <option value="STATIC_SHOP">Static Shop QR</option>
@@ -728,14 +802,14 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               </select>
             </div>
             <div>
-              <label className="mb-0.5 block text-[10.5px] font-semibold text-slate-500">
+              <label className="mb-0.5 block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">
                 {isGstInvoice ? 'GST Mode' : 'Accent Color'}
               </label>
               {isGstInvoice ? (
                 <select
                   value={gstMode}
                   onChange={(e) => setGstMode(e.target.value as 'INCLUSIVE' | 'EXCLUSIVE')}
-                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                  className={`${INPUT_XS} w-full`}
                 >
                   <option value="INCLUSIVE">GST Inclusive</option>
                   <option value="EXCLUSIVE">GST Exclusive</option>
@@ -746,28 +820,30 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                     type="color"
                     value={primaryColor}
                     onChange={(e) => setPrimaryColor(e.target.value)}
-                    className="h-6 w-8 cursor-pointer rounded border border-slate-300 bg-white"
+                    className="h-7 w-8 cursor-pointer rounded border border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-800"
                   />
-                  <span className="font-mono-num text-[11px] text-slate-600">{primaryColor}</span>
+                  <span className="font-mono-num text-[11px] text-slate-600 dark:text-slate-400">{primaryColor}</span>
                 </div>
               )}
             </div>
           </div>
 
           {/* Totals Breakdown */}
-          <div className="space-y-1.5 border-b border-slate-200 pb-3 text-xs">
+          <div className="space-y-1.5 border-b border-slate-200 pb-3 text-xs dark:border-slate-800">
             <div className="flex justify-between">
-              <span className="text-slate-500">Items Sub Total</span>
-              <span className="font-mono-num font-semibold">{formatINR(calc.subtotalPaise)}</span>
+              <span className="text-slate-500 dark:text-slate-400">Items Sub Total</span>
+              <span className="font-mono-num font-semibold text-slate-900 dark:text-slate-100">
+                {formatINR(calc.subtotalPaise)}
+              </span>
             </div>
             {calc.exchangeCreditPaise > 0 && (
-              <div className="flex justify-between text-emerald-700">
+              <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
                 <span>Exchange Deduction</span>
                 <span className="font-mono-num font-semibold">- {formatINR(calc.exchangeCreditPaise)}</span>
               </div>
             )}
             {isGstInvoice && (
-              <div className="flex justify-between text-slate-600">
+              <div className="flex justify-between text-slate-600 dark:text-slate-400">
                 <span>GST ({calc.igstTotalPaise > 0 ? 'IGST' : 'CGST + SGST'})</span>
                 <span className="font-mono-num">
                   {formatINR(calc.cgstTotalPaise + calc.sgstTotalPaise + calc.igstTotalPaise)}
@@ -775,16 +851,16 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               </div>
             )}
             <div className="flex items-center justify-between pt-1">
-              <span className="text-slate-500">Discount (₹)</span>
+              <span className="text-slate-500 dark:text-slate-400">Discount (₹)</span>
               <input
                 type="number"
                 min={0}
                 value={discountRupees}
                 onChange={(e) => setDiscountRupees(e.target.value)}
-                className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-mono-num text-xs"
+                className={`${INPUT_XS} w-24 text-right font-mono-num`}
               />
             </div>
-            <div className="flex items-center justify-between pt-2 text-base font-extrabold text-slate-950">
+            <div className="flex items-center justify-between pt-2 text-base font-extrabold text-slate-950 dark:text-white">
               <span>Grand Total</span>
               <span className="font-mono-num">{formatINR(calc.grandTotalPaise)}</span>
             </div>
@@ -793,7 +869,9 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
           {/* Split Payments + Udhar / EMI */}
           <div className="mt-3 space-y-2.5 text-xs">
             <div className="flex items-center justify-between">
-              <span className="font-bold uppercase tracking-wider text-slate-500">Payment Received Now</span>
+              <span className="font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Payment Received Now
+              </span>
               <button
                 type="button"
                 onClick={() => {
@@ -801,14 +879,14 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                   setUpiRupees('');
                   setCardRupees('');
                 }}
-                className="text-[11px] font-semibold text-blue-700 hover:underline"
+                className="text-[11px] font-semibold text-blue-700 hover:underline dark:text-blue-400"
               >
                 Full Cash
               </button>
             </div>
             <div className="grid grid-cols-3 gap-2">
               <div>
-                <label className="mb-0.5 block text-[10.5px] text-slate-500">Cash (₹)</label>
+                <label className="mb-0.5 block text-[10.5px] text-slate-500 dark:text-slate-400">Cash (₹)</label>
                 <input
                   type="number"
                   min={0}
@@ -816,11 +894,11 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                   value={cashRupees}
                   onChange={(e) => setCashRupees(e.target.value)}
                   placeholder="0"
-                  className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono-num text-xs"
+                  className={`${INPUT_XS} w-full font-mono-num`}
                 />
               </div>
               <div>
-                <label className="mb-0.5 block text-[10.5px] text-slate-500">UPI (₹)</label>
+                <label className="mb-0.5 block text-[10.5px] text-slate-500 dark:text-slate-400">UPI (₹)</label>
                 <input
                   type="number"
                   min={0}
@@ -828,11 +906,11 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                   value={upiRupees}
                   onChange={(e) => setUpiRupees(e.target.value)}
                   placeholder="0"
-                  className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono-num text-xs"
+                  className={`${INPUT_XS} w-full font-mono-num`}
                 />
               </div>
               <div>
-                <label className="mb-0.5 block text-[10.5px] text-slate-500">Card (₹)</label>
+                <label className="mb-0.5 block text-[10.5px] text-slate-500 dark:text-slate-400">Card (₹)</label>
                 <input
                   type="number"
                   min={0}
@@ -840,7 +918,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                   value={cardRupees}
                   onChange={(e) => setCardRupees(e.target.value)}
                   placeholder="0"
-                  className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono-num text-xs"
+                  className={`${INPUT_XS} w-full font-mono-num`}
                 />
               </div>
             </div>
@@ -849,29 +927,31 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                 value={upiRef}
                 onChange={(e) => setUpiRef(e.target.value)}
                 placeholder="Optional UPI Ref / UTR Number"
-                className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono-num text-xs"
+                className={`${INPUT_XS} w-full font-mono-num`}
               />
             )}
 
             {/* Udhar Balance Indicator */}
             {calc.balanceDuePaise > 0 ? (
-              <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3">
-                <div className="flex items-center justify-between font-bold text-amber-900">
+              <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 dark:border-amber-500/40 dark:bg-amber-950/50">
+                <div className="flex items-center justify-between font-bold text-amber-900 dark:text-amber-200">
                   <span>Pending Udhar Balance</span>
                   <span className="font-mono-num text-sm">{formatINR(calc.balanceDuePaise)}</span>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="mb-0.5 block text-[10px] font-semibold text-amber-800">Promised Due Date</label>
+                    <label className="mb-0.5 block text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                      Promised Due Date
+                    </label>
                     <input
                       type="date"
                       value={udharDueDate}
                       onChange={(e) => setUdharDueDate(e.target.value)}
-                      className="w-full rounded border border-amber-300 bg-white px-2 py-1 text-xs"
+                      className={`${INPUT_XS} w-full`}
                     />
                   </div>
                   <div className="flex flex-col justify-end">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-amber-900">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-amber-900 dark:text-amber-200">
                       <input
                         type="checkbox"
                         checked={enableEmi}
@@ -887,7 +967,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                         max={24}
                         value={emiMonths}
                         onChange={(e) => setEmiMonths(e.target.value)}
-                        className="mt-1 w-full rounded border border-amber-300 bg-white px-2 py-0.5 font-mono-num text-xs"
+                        className={`${INPUT_XS} mt-1 w-full font-mono-num`}
                         placeholder="Months"
                       />
                     )}
@@ -896,16 +976,16 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               </div>
             ) : (
               cart.length > 0 && (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-800">
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-950/50 dark:text-emerald-300">
                   ✓ Bill settled in full — ₹0.00 balance due
                 </div>
               )
             )}
 
             {/* Remote Print Queue Option */}
-            <label className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800">
+            <label className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-200">
               <span className="inline-flex items-center gap-2">
-                <Printer className="h-3.5 w-3.5 text-slate-600" />
+                <Printer className="h-3.5 w-3.5 text-slate-600 dark:text-slate-400" />
                 Send directly to Shop PC Print Queue
               </span>
               <input
@@ -916,14 +996,16 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
               />
             </label>
 
-            <button
+            <ActionButton
               type="submit"
-              disabled={submitting || cart.length === 0}
-              className="btn-brand flex w-full items-center justify-center gap-2 rounded-lg py-3 text-sm font-bold shadow-sm"
+              loading={submitting}
+              loadingText="Generating Bill..."
+              disabled={cart.length === 0}
+              icon={<Receipt className="h-4 w-4" />}
+              className="w-full py-3 text-sm shadow-sm"
             >
-              <Receipt className="h-4 w-4" />
-              {submitting ? 'Generating Bill...' : 'Save & Preview Branded Bill'}
-            </button>
+              Save &amp; Preview Branded Bill
+            </ActionButton>
           </div>
         </div>
       </div>

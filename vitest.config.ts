@@ -10,9 +10,11 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    setupFiles: ['./apps/web/src/__tests__/testSetup.ts'],
     include: [
       'packages/**/*.test.ts',
       'apps/api/**/*.test.ts',
+      'apps/web/**/*.test.{ts,tsx}',
       'tests/**/*.test.ts',
     ],
     testTimeout: 15000,

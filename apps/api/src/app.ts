@@ -53,6 +53,7 @@ export interface AppDeps {
   media: IMediaStorage;
   realtime: IRealtimePublisher;
   loginLimiter?: SlidingWindowRateLimiter;
+  waitUntil?: (work: Promise<unknown>) => void;
 }
 
 type AppVariables = {
@@ -70,9 +71,44 @@ function addMonthsOrDays(isoDate: string, count: number, freq: 'WEEKLY' | 'BIWEE
 }
 
 export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
-  const { env, db, media, realtime } = deps;
+  const { env, db, client, media, realtime } = deps;
   const loginLimiter = deps.loginLimiter ?? new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
   const app = new Hono<{ Variables: AppVariables }>();
+
+  // Short-TTL in-isolate session cache (30s) & one-way initialized flag to eliminate redundant Turso RTTs.
+  // Explicitly invalidated on logout, staff deactivation, or discount-cap updates.
+  const SESSION_CACHE_TTL_MS = 30_000;
+  const sessionCache = new Map<
+    string,
+    { user: AuthUser; sessionId: string; expiresAtMs: number; cachedAtMs: number }
+  >();
+  let shopInitializedCache = false;
+
+  function runInBackground(c: Context, work: Promise<unknown>): Promise<void> {
+    const safeWork = work.catch((err) => {
+      console.error('Background task failed:', err);
+    });
+    try {
+      const execCtx = c.executionCtx;
+      if (execCtx && typeof execCtx.waitUntil === 'function') {
+        execCtx.waitUntil(safeWork);
+        return Promise.resolve();
+      }
+    } catch {
+      // Non-Worker runtime (Node / Vitest) throws when reading executionCtx
+    }
+    if (deps.waitUntil) {
+      deps.waitUntil(safeWork);
+      return Promise.resolve();
+    }
+    return safeWork.then(() => undefined);
+  }
+
+  function evictSessionCacheByUserId(userId: string) {
+    for (const [k, v] of sessionCache.entries()) {
+      if (v.user.id === userId) sessionCache.delete(k);
+    }
+  }
 
   const allowedOrigins = new Set([
     ...env.CORS_ORIGINS,
@@ -136,7 +172,105 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     return `/api/media/file/${encodeURIComponent(key)}?exp=${exp}&scope=${scope}&sig=${sig}`;
   }
 
-  async function resolveAuth(c: Context): Promise<{ user: AuthUser; sessionId: string } | null> {
+  function formatShopSettingsDTO(s: typeof schema.shopSettings.$inferSelect, role: Role) {
+    return {
+      ...s,
+      defaultGstEnabled: Boolean(s.defaultGstEnabled),
+      logoUrl: buildSignedMediaUrl(s.logoMediaKey, role),
+      signatureUrl: buildSignedMediaUrl(s.signatureMediaKey, 'OWNER'),
+    };
+  }
+
+  async function computeDashboardStats(role: Role): Promise<Record<string, unknown>> {
+    const todayPattern = `${new Date().toISOString().slice(0, 10)}%`;
+    const queries: Array<{ sql: string; args: (string | number)[] }> = [
+      {
+        sql: `SELECT COUNT(*) AS today_cnt, COALESCE(SUM(grand_total_paise), 0) AS today_sales
+              FROM invoices WHERE payment_status != 'VOID' AND billed_at LIKE ?`,
+        args: [todayPattern],
+      },
+      {
+        sql: `SELECT COALESCE(SUM(balance_due_paise), 0) AS total_udhar, COALESCE(SUM(discount_paise), 0) AS total_discounts
+              FROM invoices WHERE payment_status != 'VOID'`,
+        args: [],
+      },
+      {
+        sql: `SELECT COALESCE(SUM(CASE WHEN method = 'CASH' THEN amount_paise ELSE 0 END), 0) AS today_cash,
+                     COALESCE(SUM(CASE WHEN method = 'UPI' THEN amount_paise ELSE 0 END), 0) AS today_upi
+              FROM payments WHERE paid_at LIKE ?`,
+        args: [todayPattern],
+      },
+      {
+        sql: `SELECT COUNT(*) AS in_stock_mobiles, COALESCE(SUM(purchase_price_paise), 0) AS mobile_cost
+              FROM inventory_units WHERE status = 'IN_STOCK'`,
+        args: [],
+      },
+      {
+        sql: `SELECT COALESCE(SUM(CASE WHEN stock_qty <= low_stock_threshold THEN 1 ELSE 0 END), 0) AS low_acc,
+                     COALESCE(SUM(purchase_price_paise * stock_qty), 0) AS acc_cost
+              FROM inventory_accessories`,
+        args: [],
+      },
+      {
+        sql: `SELECT COUNT(*) AS open_repairs FROM repair_jobs WHERE status NOT IN ('DELIVERED', 'CANCELLED')`,
+        args: [],
+      },
+      {
+        sql: `SELECT COUNT(*) AS pending_prints FROM print_queue WHERE status = 'PENDING'`,
+        args: [],
+      },
+    ];
+
+    if (role === 'OWNER') {
+      queries.push({
+        sql: `SELECT COALESCE(SUM(ii.line_total_paise), 0) AS total_rev,
+                     COALESCE(SUM(ii.cost_snapshot_paise), 0) AS total_cost
+              FROM invoice_items ii
+              INNER JOIN invoices i ON i.id = ii.invoice_id
+              WHERE i.payment_status != 'VOID' AND ii.item_kind != 'EXCHANGE_CREDIT'`,
+        args: [],
+      });
+    }
+
+    // Single Turso HTTP round-trip for ALL dashboard KPIs!
+    const results = await client.batch(queries, 'read');
+    const r0 = results[0]?.rows[0];
+    const r1 = results[1]?.rows[0];
+    const r2 = results[2]?.rows[0];
+    const r3 = results[3]?.rows[0];
+    const r4 = results[4]?.rows[0];
+    const r5 = results[5]?.rows[0];
+    const r6 = results[6]?.rows[0];
+
+    const baseStats: Record<string, unknown> = {
+      todaySalesPaise: Number(r0?.today_sales ?? 0),
+      todayInvoicesCount: Number(r0?.today_cnt ?? 0),
+      todayCashPaise: Number(r2?.today_cash ?? 0),
+      todayUpiPaise: Number(r2?.today_upi ?? 0),
+      totalUdharOutstandingPaise: Number(r1?.total_udhar ?? 0),
+      inStockMobiles: Number(r3?.in_stock_mobiles ?? 0),
+      lowStockAccessories: Number(r4?.low_acc ?? 0),
+      openRepairs: Number(r5?.open_repairs ?? 0),
+      pendingRemotePrints: Number(r6?.pending_prints ?? 0),
+    };
+
+    // STRICT RBAC: Net Profit & Stock Cost Valuation ONLY computed & returned for OWNER!
+    if (role === 'OWNER') {
+      const r7 = results[7]?.rows[0];
+      const totalRevenue = Number(r7?.total_rev ?? 0);
+      const totalCost = Number(r7?.total_cost ?? 0);
+      const totalDiscounts = Number(r1?.total_discounts ?? 0);
+      const stockValuationPaise = Number(r3?.mobile_cost ?? 0) + Number(r4?.acc_cost ?? 0);
+      baseStats.ownerMetrics = {
+        totalNetProfitPaise: totalRevenue - totalCost - totalDiscounts,
+        stockCostValuationPaise: stockValuationPaise,
+      };
+    }
+
+    return baseStats;
+  }
+
+  async function resolveAuth(c: Context): Promise<{ user: AuthUser; sessionId: string; tokenHash: string } | null> {
     const authHdr = c.req.header('Authorization');
     const bearer = authHdr?.startsWith('Bearer ') ? authHdr.slice(7).trim() : undefined;
     const cookieToken = getCookie(c, SESSION_COOKIE);
@@ -144,6 +278,12 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     if (!rawToken) return null;
 
     const tokenHash = hashSessionToken(rawToken, env.SESSION_SECRET);
+    const nowMs = Date.now();
+    const cached = sessionCache.get(tokenHash);
+    if (cached && nowMs - cached.cachedAtMs < SESSION_CACHE_TTL_MS && cached.expiresAtMs > nowMs) {
+      return { sessionId: cached.sessionId, user: cached.user, tokenHash };
+    }
+
     const rows = await db
       .select({
         sessionId: schema.sessions.id,
@@ -161,21 +301,30 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       .limit(1);
 
     const row = rows[0];
-    if (!row || !row.isActive) return null;
-    if (new Date(row.expiresAt).getTime() <= Date.now()) {
+    if (!row || !row.isActive) {
+      sessionCache.delete(tokenHash);
+      return null;
+    }
+    const expiresAtMs = new Date(row.expiresAt).getTime();
+    if (expiresAtMs <= nowMs) {
+      sessionCache.delete(tokenHash);
       await db.delete(schema.sessions).where(eq(schema.sessions.id, row.sessionId));
       return null;
     }
-    return {
-      sessionId: row.sessionId,
-      user: {
-        id: row.userId,
-        name: row.name,
-        phone: row.phone,
-        role: row.role as Role,
-        maxDiscountPaise: row.maxDiscountPaise,
-      },
+    const authUser: AuthUser = {
+      id: row.userId,
+      name: row.name,
+      phone: row.phone,
+      role: row.role as Role,
+      maxDiscountPaise: row.maxDiscountPaise,
     };
+    sessionCache.set(tokenHash, {
+      sessionId: row.sessionId,
+      user: authUser,
+      expiresAtMs,
+      cachedAtMs: nowMs,
+    });
+    return { sessionId: row.sessionId, user: authUser, tokenHash };
   }
 
   async function requireAuth(c: Context<{ Variables: AppVariables }>, next: () => Promise<void>) {
@@ -199,15 +348,57 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   // =========================================================================
   // HEALTH & FIRST-RUN SETUP (ZERO HARDCODED SHOP DATA)
   // =========================================================================
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.5' }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.6' }));
 
   app.get('/api/setup/status', async (c) => {
+    if (shopInitializedCache) {
+      return c.json({ initialized: true });
+    }
     const owners = await db
-      .select({ count: sql<number>`count(*)` })
+      .select({ id: schema.users.id })
       .from(schema.users)
-      .where(eq(schema.users.role, 'OWNER'));
-    const initialized = (owners[0]?.count ?? 0) > 0;
+      .where(eq(schema.users.role, 'OWNER'))
+      .limit(1);
+    const initialized = owners.length > 0;
+    if (initialized) shopInitializedCache = true;
     return c.json({ initialized });
+  });
+
+  // Single-hop boot endpoint: collapses setup/status + auth/me + settings + dashboard into ONE request!
+  app.get('/api/session/bootstrap', async (c) => {
+    const resolved = await resolveAuth(c);
+    if (resolved) {
+      shopInitializedCache = true;
+      const [settingsRows, dashboard] = await Promise.all([
+        db.select().from(schema.shopSettings).where(eq(schema.shopSettings.id, 1)).limit(1),
+        computeDashboardStats(resolved.user.role),
+      ]);
+      const s = settingsRows[0];
+      return c.json({
+        initialized: true,
+        user: resolved.user,
+        settings: s ? formatShopSettingsDTO(s, resolved.user.role) : null,
+        dashboard,
+      });
+    }
+
+    let initialized = shopInitializedCache;
+    if (!initialized) {
+      const owners = await db
+        .select({ id: schema.users.id })
+        .from(schema.users)
+        .where(eq(schema.users.role, 'OWNER'))
+        .limit(1);
+      initialized = owners.length > 0;
+      if (initialized) shopInitializedCache = true;
+    }
+
+    return c.json({
+      initialized,
+      user: null,
+      settings: null,
+      dashboard: null,
+    });
   });
 
   app.post('/api/setup/bootstrap', async (c) => {
@@ -272,14 +463,30 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     const rawToken = generateSessionToken();
     const tokenHash = hashSessionToken(rawToken, env.SESSION_SECRET);
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+    const sessionId = newId();
     await db.insert(schema.sessions).values({
-      id: newId(),
+      id: sessionId,
       userId: ownerId,
       tokenHash,
       userAgent: c.req.header('User-Agent') ?? '',
       ipAddress: c.req.header('x-forwarded-for') ?? '',
       expiresAt,
       createdAt: now,
+    });
+
+    const ownerUser: AuthUser = {
+      id: ownerId,
+      name: d.ownerName,
+      phone: d.ownerPhone,
+      role: 'OWNER',
+      maxDiscountPaise: 500_000_00,
+    };
+    shopInitializedCache = true;
+    sessionCache.set(tokenHash, {
+      sessionId,
+      user: ownerUser,
+      expiresAtMs: new Date(expiresAt).getTime(),
+      cachedAtMs: Date.now(),
     });
 
     setCookie(c, SESSION_COOKIE, rawToken, {
@@ -290,11 +497,13 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
     });
 
-    await writeAudit(ownerId, 'SHOP_BOOTSTRAP', 'shop_settings', '1', { shopName: d.shopName });
+    const settingsRows = await db.select().from(schema.shopSettings).where(eq(schema.shopSettings.id, 1)).limit(1);
+    await runInBackground(c, writeAudit(ownerId, 'SHOP_BOOTSTRAP', 'shop_settings', '1', { shopName: d.shopName }));
     return c.json(
       {
         token: rawToken,
-        user: { id: ownerId, name: d.ownerName, phone: d.ownerPhone, role: 'OWNER' },
+        user: ownerUser,
+        settings: settingsRows[0] ? formatShopSettingsDTO(settingsRows[0], 'OWNER') : null,
       },
       201,
     );
@@ -318,11 +527,11 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       return c.json({ error: 'Too many login attempts. Please try again later.' }, 429);
     }
 
-    const found = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.phone, parsed.data.phone))
-      .limit(1);
+    // Fetch user + shop settings in parallel so login returns everything needed in ONE round-trip!
+    const [found, settingsRows] = await Promise.all([
+      db.select().from(schema.users).where(eq(schema.users.phone, parsed.data.phone)).limit(1),
+      db.select().from(schema.shopSettings).where(eq(schema.shopSettings.id, 1)).limit(1),
+    ]);
 
     const user = found[0];
     if (!user || !user.isActive) {
@@ -339,15 +548,31 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     const tokenHash = hashSessionToken(rawToken, env.SESSION_SECRET);
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+    const sessionId = newId();
 
     await db.insert(schema.sessions).values({
-      id: newId(),
+      id: sessionId,
       userId: user.id,
       tokenHash,
       userAgent: c.req.header('User-Agent') ?? '',
       ipAddress: ip,
       expiresAt,
       createdAt: now,
+    });
+
+    const authUser: AuthUser = {
+      id: user.id,
+      name: user.name,
+      phone: user.phone,
+      role: user.role as Role,
+      maxDiscountPaise: user.maxDiscountPaise,
+    };
+    shopInitializedCache = true;
+    sessionCache.set(tokenHash, {
+      sessionId,
+      user: authUser,
+      expiresAtMs: new Date(expiresAt).getTime(),
+      cachedAtMs: Date.now(),
     });
 
     setCookie(c, SESSION_COOKIE, rawToken, {
@@ -358,22 +583,20 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
     });
 
-    await writeAudit(user.id, 'AUTH_LOGIN', 'user', user.id, { ip });
+    await runInBackground(c, writeAudit(user.id, 'AUTH_LOGIN', 'user', user.id, { ip }));
 
     return c.json({
       token: rawToken,
-      user: {
-        id: user.id,
-        name: user.name,
-        phone: user.phone,
-        role: user.role,
-        maxDiscountPaise: user.maxDiscountPaise,
-      },
+      user: authUser,
+      settings: settingsRows[0] ? formatShopSettingsDTO(settingsRows[0], authUser.role) : null,
     });
   });
 
   app.post('/api/auth/logout', requireAuth, async (c) => {
     const sid = c.get('sessionId');
+    for (const [k, v] of sessionCache.entries()) {
+      if (v.sessionId === sid) sessionCache.delete(k);
+    }
     await db.delete(schema.sessions).where(eq(schema.sessions.id, sid));
     deleteCookie(c, SESSION_COOKIE, { path: '/' });
     return c.json({ ok: true });
@@ -430,7 +653,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       isActive: 1,
       createdAt: now,
     });
-    await writeAudit(c.get('user').id, 'STAFF_CREATE', 'user', id, { name: parsed.data.name });
+    await runInBackground(c, writeAudit(c.get('user').id, 'STAFF_CREATE', 'user', id, { name: parsed.data.name }));
     return c.json(
       {
         staff: {
@@ -458,10 +681,11 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     if (Object.keys(updates).length === 0) return c.json({ error: 'No valid fields' }, 400);
 
     await db.update(schema.users).set(updates).where(and(eq(schema.users.id, targetId), eq(schema.users.role, 'STAFF')));
+    evictSessionCacheByUserId(targetId);
     if (updates.isActive === 0) {
       await db.delete(schema.sessions).where(eq(schema.sessions.userId, targetId));
     }
-    await writeAudit(c.get('user').id, 'STAFF_UPDATE', 'user', targetId, updates);
+    await runInBackground(c, writeAudit(c.get('user').id, 'STAFF_UPDATE', 'user', targetId, updates));
     return c.json({ ok: true });
   });
 
@@ -515,7 +739,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     if (d.signatureMediaKey !== undefined) updates.signatureMediaKey = d.signatureMediaKey;
 
     await db.update(schema.shopSettings).set(updates).where(eq(schema.shopSettings.id, 1));
-    await writeAudit(c.get('user').id, 'SETTINGS_UPDATE', 'shop_settings', '1', { keys: Object.keys(d) });
+    await runInBackground(c, writeAudit(c.get('user').id, 'SETTINGS_UPDATE', 'shop_settings', '1', { keys: Object.keys(d) }));
     const rows = await db.select().from(schema.shopSettings).where(eq(schema.shopSettings.id, 1)).limit(1);
     const s = rows[0]!;
     return c.json({
@@ -657,7 +881,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     };
 
     await db.insert(schema.inventoryUnits).values(record);
-    await writeAudit(c.get('user').id, 'UNIT_CREATE', 'inventory_unit', id, { imei1: d.imei1, unitType: d.unitType });
+    await runInBackground(c, writeAudit(c.get('user').id, 'UNIT_CREATE', 'inventory_unit', id, { imei1: d.imei1, unitType: d.unitType }));
 
     return c.json({ unit: sanitizeInventoryUnitForRole(record, c.get('user').role) }, 201);
   });
@@ -694,7 +918,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     const now = new Date().toISOString();
     const record = { id, ...d, updatedAt: now };
     await db.insert(schema.inventoryAccessories).values(record);
-    await writeAudit(c.get('user').id, 'ACCESSORY_CREATE', 'inventory_accessory', id, { sku: d.sku, qty: d.stockQty });
+    await runInBackground(c, writeAudit(c.get('user').id, 'ACCESSORY_CREATE', 'inventory_accessory', id, { sku: d.sku, qty: d.stockQty }));
     return c.json({ accessory: sanitizeAccessoryForRole(record, c.get('user').role) }, 201);
   });
 
@@ -720,7 +944,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       .update(schema.inventoryAccessories)
       .set({ stockQty: nextQty, updatedAt: new Date().toISOString() })
       .where(eq(schema.inventoryAccessories.id, id));
-    await writeAudit(c.get('user').id, 'ACCESSORY_STOCK_ADJUST', 'inventory_accessory', id, { delta, nextQty });
+    await runInBackground(c, writeAudit(c.get('user').id, 'ACCESSORY_STOCK_ADJUST', 'inventory_accessory', id, { delta, nextQty }));
     return c.json({ ok: true, stockQty: nextQty });
   });
 
@@ -844,6 +1068,8 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     let finalInvoiceNo = '';
     let resolvedCustomerId = '';
     let createdPrintJobId: string | null = null;
+    const insertedItemsForResponse: Array<Record<string, unknown>> = [];
+    const insertedPaymentsForResponse: Array<{ id: string; method: string; amountPaise: number; referenceNo: string; paidAt: string }> = [];
 
     try {
       await db.transaction(async (tx) => {
@@ -1022,7 +1248,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
         for (let i = 0; i < d.items.length; i++) {
           const rawItem = d.items[i]!;
           const computed = calc.lines[i]!;
-          await tx.insert(schema.invoiceItems).values({
+          const itemRecord = {
             id: newId(),
             invoiceId,
             itemKind: computed.itemKind,
@@ -1040,13 +1266,19 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
             sgstPaise: computed.sgstPaise,
             igstPaise: computed.igstPaise,
             lineTotalPaise: computed.lineTotalPaise,
+          };
+          await tx.insert(schema.invoiceItems).values(itemRecord);
+          insertedItemsForResponse.push({
+            ...sanitizeInvoiceItemForRole(itemRecord as unknown as Record<string, unknown>, user.role),
+            meta: rawItem.meta ?? {},
           });
         }
 
         // 6. Append Payment Splits
         for (const p of d.payments) {
+          const payRowId = newId();
           await tx.insert(schema.payments).values({
-            id: newId(),
+            id: payRowId,
             invoiceId,
             customerId: resolvedCustomerId,
             method: p.method,
@@ -1056,6 +1288,13 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
             receivedBy: user.id,
             paidAt: now,
             notes: '',
+          });
+          insertedPaymentsForResponse.push({
+            id: payRowId,
+            method: p.method,
+            amountPaise: p.amountPaise,
+            referenceNo: p.referenceNo,
+            paidAt: now,
           });
         }
 
@@ -1112,25 +1351,85 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       throw err;
     }
 
-    await writeAudit(user.id, 'INVOICE_CREATE', 'invoice', invoiceId, {
-      invoiceNo: finalInvoiceNo,
-      grandTotalPaise: calc.grandTotalPaise,
-      balanceDuePaise: calc.balanceDuePaise,
-    });
+    await runInBackground(
+      c,
+      writeAudit(user.id, 'INVOICE_CREATE', 'invoice', invoiceId, {
+        invoiceNo: finalInvoiceNo,
+        grandTotalPaise: calc.grandTotalPaise,
+        balanceDuePaise: calc.balanceDuePaise,
+      }),
+    );
 
     if (createdPrintJobId) {
-      await realtime.publishPrintEvent({
-        type: 'print_job.created',
-        jobId: createdPrintJobId,
-        invoiceId,
-        invoiceNo: finalInvoiceNo,
-        customerName: d.customer.name,
-        grandTotalPaise: calc.grandTotalPaise,
-        paperSize: d.paperSize,
-        requestedByName: user.name,
-        createdAt: now,
-      });
+      await runInBackground(
+        c,
+        realtime.publishPrintEvent({
+          type: 'print_job.created',
+          jobId: createdPrintJobId,
+          invoiceId,
+          invoiceNo: finalInvoiceNo,
+          customerName: d.customer.name,
+          grandTotalPaise: calc.grandTotalPaise,
+          paperSize: d.paperSize,
+          requestedByName: user.name,
+          createdAt: now,
+        }),
+      );
     }
+
+    const fullInvoice = {
+      invoice: {
+        id: invoiceId,
+        invoiceNo: finalInvoiceNo,
+        invoiceType: d.invoiceType,
+        billedAt: now,
+        isGstInvoice: d.isGstInvoice,
+        gstMode: d.gstMode,
+        placeOfSupply: d.placeOfSupply || settings.stateCode,
+        billTheme: d.billTheme,
+        paperSize: d.paperSize,
+        signMode: d.signMode,
+        qrMode: d.qrMode,
+        primaryColor: d.primaryColor || settings.primaryColor,
+        subtotalPaise: calc.subtotalPaise,
+        exchangeCreditPaise: calc.exchangeCreditPaise,
+        discountPaise: calc.discountPaise,
+        taxableTotalPaise: calc.taxableTotalPaise,
+        cgstPaise: calc.cgstTotalPaise,
+        sgstPaise: calc.sgstTotalPaise,
+        igstPaise: calc.igstTotalPaise,
+        grandTotalPaise: calc.grandTotalPaise,
+        paidTotalPaise: calc.paidTotalPaise,
+        balanceDuePaise: calc.balanceDuePaise,
+        udharDueDate: d.udharDueDate,
+        paymentStatus: calc.paymentStatus,
+        publicShareToken,
+        notes: d.notes,
+      },
+      customer: {
+        id: resolvedCustomerId,
+        name: d.customer.name,
+        phone: d.customer.phone,
+        address: d.customer.address,
+        gstin: d.customer.gstin,
+      },
+      billedBy: { name: user.name, role: user.role },
+      items: insertedItemsForResponse,
+      payments: insertedPaymentsForResponse,
+      shop: {
+        shopName: settings.shopName,
+        tagline: settings.tagline,
+        proprietorName: settings.proprietorName,
+        address: settings.address,
+        phone: settings.phone,
+        gstin: settings.gstin,
+        stateCode: settings.stateCode,
+        upiId: settings.upiId,
+        declarationText: settings.declarationText,
+        logoUrl: buildSignedMediaUrl(settings.logoMediaKey, user.role),
+        signatureUrl: buildSignedMediaUrl(settings.signatureMediaKey, 'OWNER'),
+      },
+    };
 
     return c.json(
       {
@@ -1144,6 +1443,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
           paymentStatus: calc.paymentStatus,
           printJobId: createdPrintJobId,
         },
+        fullInvoice,
       },
       201,
     );
@@ -1180,7 +1480,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
         .where(eq(schema.invoices.id, id));
     });
 
-    await writeAudit(c.get('user').id, 'INVOICE_VOID', 'invoice', id, { invoiceNo: inv.invoiceNo });
+    await runInBackground(c, writeAudit(c.get('user').id, 'INVOICE_VOID', 'invoice', id, { invoiceNo: inv.invoiceNo }));
     return c.json({ ok: true });
   });
 
@@ -1417,12 +1717,15 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       throw err;
     }
 
-    await writeAudit(user.id, 'PAYMENT_RECORD', 'payment', payId, {
-      customerId: d.customerId,
-      invoiceId: d.invoiceId,
-      amountPaise: d.amountPaise,
-      method: d.method,
-    });
+    await runInBackground(
+      c,
+      writeAudit(user.id, 'PAYMENT_RECORD', 'payment', payId, {
+        customerId: d.customerId,
+        invoiceId: d.invoiceId,
+        amountPaise: d.amountPaise,
+        method: d.method,
+      }),
+    );
 
     return c.json({ payment: { id: payId, amountPaise: d.amountPaise, remainingInvoiceBalancePaise: updatedBalance } }, 201);
   });
@@ -1502,7 +1805,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       updatedAt: now,
     });
 
-    await writeAudit(user.id, 'REPAIR_CREATE', 'repair_job', id, { jobNo });
+    await runInBackground(c, writeAudit(user.id, 'REPAIR_CREATE', 'repair_job', id, { jobNo }));
     return c.json({ repair: { id, jobNo, status: 'RECEIVED' } }, 201);
   });
 
@@ -1521,7 +1824,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     if (parsed.data.notes !== undefined) updates.notes = parsed.data.notes;
 
     await db.update(schema.repairJobs).set(updates).where(eq(schema.repairJobs.id, id));
-    await writeAudit(c.get('user').id, 'REPAIR_UPDATE', 'repair_job', id, { status: parsed.data.status });
+    await runInBackground(c, writeAudit(c.get('user').id, 'REPAIR_UPDATE', 'repair_job', id, { status: parsed.data.status }));
     return c.json({ ok: true });
   });
 
@@ -1578,7 +1881,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       scannedByName: user.name,
       scannedAt: new Date().toISOString(),
     };
-    await realtime.publishScanEvent(event);
+    await runInBackground(c, realtime.publishScanEvent(event));
     return c.json({ ok: true, relayed: event });
   });
 
@@ -1607,65 +1910,8 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   // =========================================================================
   app.get('/api/reports/dashboard', requireAuth, async (c) => {
     const role = c.get('user').role;
-    const todayPrefix = new Date().toISOString().slice(0, 10);
-
-    const [allInvs, allPays, allUnits, allAccs, allRepairs, pendingPrints] = await Promise.all([
-      db.select().from(schema.invoices),
-      db.select().from(schema.payments),
-      db.select().from(schema.inventoryUnits),
-      db.select().from(schema.inventoryAccessories),
-      db.select().from(schema.repairJobs),
-      db.select({ count: sql<number>`count(*)` }).from(schema.printQueue).where(eq(schema.printQueue.status, 'PENDING')),
-    ]);
-
-    const activeInvs = allInvs.filter((i) => i.paymentStatus !== 'VOID');
-    const todayInvs = activeInvs.filter((i) => i.billedAt.startsWith(todayPrefix));
-    const todayPays = allPays.filter((p) => p.paidAt.startsWith(todayPrefix));
-
-    const todaySalesPaise = todayInvs.reduce((s, i) => s + i.grandTotalPaise, 0);
-    const todayCashPaise = todayPays.filter((p) => p.method === 'CASH').reduce((s, p) => s + p.amountPaise, 0);
-    const todayUpiPaise = todayPays.filter((p) => p.method === 'UPI').reduce((s, p) => s + p.amountPaise, 0);
-    const totalUdharOutstandingPaise = activeInvs.reduce((s, i) => s + i.balanceDuePaise, 0);
-
-    const inStockMobiles = allUnits.filter((u) => u.status === 'IN_STOCK').length;
-    const lowStockAccessories = allAccs.filter((a) => a.stockQty <= a.lowStockThreshold).length;
-    const openRepairs = allRepairs.filter((r) => !['DELIVERED', 'CANCELLED'].includes(r.status)).length;
-
-    const baseStats: Record<string, unknown> = {
-      todaySalesPaise,
-      todayInvoicesCount: todayInvs.length,
-      todayCashPaise,
-      todayUpiPaise,
-      totalUdharOutstandingPaise,
-      inStockMobiles,
-      lowStockAccessories,
-      openRepairs,
-      pendingRemotePrints: pendingPrints[0]?.count ?? 0,
-    };
-
-    // STRICT RBAC: Net Profit & Stock Cost Valuation ONLY computed & returned for OWNER!
-    if (role === 'OWNER') {
-      const items = await db.select().from(schema.invoiceItems);
-      const validInvIds = new Set(activeInvs.map((i) => i.id));
-      let totalRevenue = 0;
-      let totalCost = 0;
-      for (const it of items) {
-        if (!validInvIds.has(it.invoiceId) || it.itemKind === 'EXCHANGE_CREDIT') continue;
-        totalRevenue += it.lineTotalPaise;
-        totalCost += it.costSnapshotPaise;
-      }
-      const totalDiscounts = activeInvs.reduce((s, i) => s + i.discountPaise, 0);
-      const stockValuationPaise =
-        allUnits.filter((u) => u.status === 'IN_STOCK').reduce((s, u) => s + u.purchasePricePaise, 0) +
-        allAccs.reduce((s, a) => s + a.purchasePricePaise * a.stockQty, 0);
-
-      baseStats.ownerMetrics = {
-        totalNetProfitPaise: totalRevenue - totalCost - totalDiscounts,
-        stockCostValuationPaise: stockValuationPaise,
-      };
-    }
-
-    return c.json({ stats: baseStats });
+    const stats = await computeDashboardStats(role);
+    return c.json({ stats });
   });
 
   app.get('/api/reports/gstr1', requireAuth, requireOwner, async (c) => {
