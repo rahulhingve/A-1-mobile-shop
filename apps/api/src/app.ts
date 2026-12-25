@@ -17,6 +17,7 @@ import {
   UpdateRepairStatusSchema,
   ScanRelayPayloadSchema,
   calculateBill,
+  parseReleasesAtomFeed,
   selectLatestReleaseForChannel,
   type AppReleaseInfo,
   type GitHubReleaseRaw,
@@ -99,19 +100,64 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     if (releasesCache && nowMs - releasesCache.fetchedAtMs < UPDATE_CACHE_TTL_MS) {
       return releasesCache.raw;
     }
-    const res = await fetch('https://api.github.com/repos/rahulhingve/A-1-mobile-shop/releases?per_page=15', {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'MobileShopPOS-UpdateProxy/1.0',
-      },
-    });
-    if (!res.ok) {
-      if (releasesCache) return releasesCache.raw;
-      throw new Error(`GitHub Releases API returned ${res.status}`);
+
+    // 1. Try GitHub REST API first (includes exact asset byte sizes & release notes)
+    try {
+      const res = await fetch('https://api.github.com/repos/rahulhingve/A-1-mobile-shop/releases?per_page=15', {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'MobileShopPOS-UpdateProxy/1.0',
+        },
+      });
+      if (res.ok) {
+        const raw = (await res.json()) as GitHubReleaseRaw[];
+        if (Array.isArray(raw) && raw.length > 0) {
+          releasesCache = { fetchedAtMs: nowMs, raw };
+          return raw;
+        }
+      }
+    } catch {
+      // Fall through to rate-limit-free GitHub Atom feed
     }
-    const raw = (await res.json()) as GitHubReleaseRaw[];
-    releasesCache = { fetchedAtMs: nowMs, raw: Array.isArray(raw) ? raw : [] };
-    return releasesCache.raw;
+
+    // 2. Fallback: Public GitHub Releases Atom feed (Fastly CDN — ZERO 60/hr IP rate limit!)
+    const atomRes = await fetch('https://github.com/rahulhingve/A-1-mobile-shop/releases.atom', {
+      headers: { 'User-Agent': 'MobileShopPOS-UpdateProxy/1.0' },
+    });
+    if (!atomRes.ok) {
+      if (releasesCache) return releasesCache.raw;
+      throw new Error(`GitHub Releases feed returned ${atomRes.status}`);
+    }
+    const xml = await atomRes.text();
+    const parsed = parseReleasesAtomFeed(xml).slice(0, 6);
+
+    // Verify top candidates have uploaded installer assets so in-progress CI builds are never advertised early
+    const verified: GitHubReleaseRaw[] = [];
+    for (const rel of parsed) {
+      const checkedAssets = await Promise.all(
+        (rel.assets ?? []).map(async (asset) => {
+          if (!asset.browser_download_url) return null;
+          try {
+            const head = await fetch(asset.browser_download_url, { method: 'HEAD', redirect: 'manual' });
+            if (head.status === 200 || head.status === 301 || head.status === 302) {
+              return asset;
+            }
+          } catch {
+            // Asset not uploaded yet
+          }
+          return null;
+        }),
+      );
+      const liveAssets = checkedAssets.filter((a): a is NonNullable<typeof a> => a !== null);
+      if (liveAssets.length > 0) {
+        verified.push({ ...rel, assets: liveAssets });
+        // Stop probing once we have confirmed latest prerelease & stable candidates
+        if (verified.length >= 2) break;
+      }
+    }
+
+    releasesCache = { fetchedAtMs: nowMs, raw: verified };
+    return verified;
   }
 
   function runInBackground(c: Context, work: Promise<unknown>): Promise<void> {

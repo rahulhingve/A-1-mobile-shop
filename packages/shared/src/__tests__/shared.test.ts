@@ -14,6 +14,7 @@ import {
   buildInvoiceWhatsAppMessage,
   compareSemver,
   isNewerVersion,
+  parseReleasesAtomFeed,
   selectLatestReleaseForChannel,
   CreateMobileUnitSchema,
   ShopSettingsUpdateSchema,
@@ -256,6 +257,21 @@ describe('@pos/shared — WhatsApp URL, Offline QR SVG & Strict Zod Validation',
     ];
     expect(selectLatestReleaseForChannel(withStable, 'stable')?.version).toBe('0.1.0');
     expect(selectLatestReleaseForChannel(withStable, 'development')?.version).toBe('0.1.0');
+  });
+
+  it('parses GitHub Releases Atom XML feed cleanly as rate-limit-free fallback', () => {
+    const sampleAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <entry>
+          <updated>2026-12-25T06:33:57Z</updated>
+          <link rel="alternate" type="text/html" href="https://github.com/rahulhingve/A-1-mobile-shop/releases/tag/v0.1.0-rc.7"/>
+        </entry>
+      </feed>`;
+    const parsed = parseReleasesAtomFeed(sampleAtom);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]?.tag_name).toBe('v0.1.0-rc.7');
+    expect(parsed[0]?.prerelease).toBe(true);
+    expect(parsed[0]?.assets?.[0]?.browser_download_url).toContain('mobile-shop-pos-android-v0.1.0-rc.7.apk');
   });
 
   it('generates valid SVG UPI QR code offline', () => {

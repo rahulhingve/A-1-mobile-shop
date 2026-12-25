@@ -79,7 +79,7 @@ const SAMPLE_FULL_BILL: InvoiceFullDTO = {
     balanceDuePaise: 0,
     udharDueDate: '',
     paymentStatus: 'PAID',
-    publicShareToken: 'abcdefghijklmnopqrstuv.1234567890123456789012',
+    publicShareToken: 'testtoken0000000000000.testsig000000000000000',
   },
   customer: { name: 'Ramesh', phone: '9876543210', address: 'Town', gstin: '' },
   items: [

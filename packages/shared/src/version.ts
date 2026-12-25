@@ -95,6 +95,45 @@ export function isNewerVersion(latestRaw: string, currentRaw: string): boolean {
   return compareSemver(latestRaw, currentRaw) > 0;
 }
 
+export function parseReleasesAtomFeed(
+  xml: string,
+  repoSlug = 'rahulhingve/A-1-mobile-shop',
+): GitHubReleaseRaw[] {
+  const entries: GitHubReleaseRaw[] = [];
+  const entryRegex = /<entry>([\s\S]*?)<\/entry>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = entryRegex.exec(xml)) !== null) {
+    const block = match[1] ?? '';
+    const linkMatch = block.match(/href="https:\/\/github\.com\/[^"]+\/releases\/tag\/([^"]+)"/i);
+    const updatedMatch = block.match(/<updated>([^<]+)<\/updated>/i);
+    const tag = linkMatch?.[1]?.trim();
+    if (!tag || !parseSemver(tag)) continue;
+
+    const baseDl = `https://github.com/${repoSlug}/releases/download/${encodeURIComponent(tag)}`;
+    entries.push({
+      tag_name: tag,
+      draft: false,
+      prerelease: isPrereleaseVersion(tag),
+      published_at: updatedMatch?.[1]?.trim() ?? '',
+      body: `Mobile Shop POS ${tag}`,
+      html_url: `https://github.com/${repoSlug}/releases/tag/${encodeURIComponent(tag)}`,
+      assets: [
+        {
+          name: `mobile-shop-pos-android-${tag}.apk`,
+          browser_download_url: `${baseDl}/mobile-shop-pos-android-${encodeURIComponent(tag)}.apk`,
+          size: 0,
+        },
+        {
+          name: `mobile-shop-pos-windows-${tag}-setup.exe`,
+          browser_download_url: `${baseDl}/mobile-shop-pos-windows-${encodeURIComponent(tag)}-setup.exe`,
+          size: 0,
+        },
+      ],
+    });
+  }
+  return entries;
+}
+
 export function selectLatestReleaseForChannel(
   rawReleases: GitHubReleaseRaw[],
   channel: UpdateChannel,

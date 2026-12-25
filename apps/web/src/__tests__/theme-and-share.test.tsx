@@ -56,7 +56,7 @@ const SAMPLE_INVOICE: InvoiceFullDTO = {
     balanceDuePaise: 0,
     udharDueDate: '',
     paymentStatus: 'PAID',
-    publicShareToken: 'abcdefghijklmnopqrstuv.1234567890123456789012',
+    publicShareToken: 'testtoken0000000000000.testsig000000000000000',
   },
   customer: { name: 'Test Buyer', phone: '9876543210', address: 'Test Town', gstin: '' },
   billedBy: { name: 'Demo Owner', role: 'OWNER' },

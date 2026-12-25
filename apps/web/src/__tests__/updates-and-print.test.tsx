@@ -170,13 +170,13 @@ describe('Auto-Update Notification Banner, Stable/Dev Channel Switcher & Public 
     );
     const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
 
-    wrap(<PublicBillPage token="abcdefghijklmnopqrstuv.1234567890123456789012." />);
+    wrap(<PublicBillPage token="testtoken0000000000000.testsig000000000000000." />);
     await waitFor(() => {
       expect(screen.getAllByText(/DEMO-0105/).length).toBeGreaterThanOrEqual(1);
       expect(screen.getByText(/30 दिनों/)).toBeInTheDocument();
     });
     expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringMatching(/\/api\/public\/bill\/abcdefghijklmnopqrstuv\.1234567890123456789012$/),
+      expect.stringMatching(/\/api\/public\/bill\/testtoken0000000000000\.testsig000000000000000$/),
       expect.anything(),
     );
 
