@@ -21,20 +21,20 @@ const NEWER_RC_RELEASE = {
   channel: 'development',
   hasRelease: true,
   latest: {
-    tagName: 'v0.9.0-rc.1',
-    version: '0.9.0-rc.1',
+    tagName: 'v1.2.0-rc.1',
+    version: '1.2.0-rc.1',
     isPrerelease: true,
     publishedAt: '2026-12-25T07:00:00Z',
     notes: 'Faster billing & updates',
-    htmlUrl: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/tag/v0.9.0-rc.1',
+    htmlUrl: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/tag/v1.2.0-rc.1',
     android: {
-      name: 'mobile-shop-pos-android-v0.9.0-rc.1.apk',
-      url: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/download/v0.9.0-rc.1/mobile-shop-pos-android-v0.9.0-rc.1.apk',
+      name: 'mobile-shop-pos-android-v1.2.0-rc.1.apk',
+      url: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/download/v1.2.0-rc.1/mobile-shop-pos-android-v1.2.0-rc.1.apk',
       sizeBytes: 4500000,
     },
     windows: {
-      name: 'mobile-shop-pos-windows-v0.9.0-rc.1-setup.exe',
-      url: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/download/v0.9.0-rc.1/mobile-shop-pos-windows-v0.9.0-rc.1-setup.exe',
+      name: 'mobile-shop-pos-windows-v1.2.0-rc.1-setup.exe',
+      url: 'https://github.com/rahulhingve/A-1-mobile-shop/releases/download/v1.2.0-rc.1/mobile-shop-pos-windows-v1.2.0-rc.1-setup.exe',
       sizeBytes: 2300000,
     },
   },
@@ -62,12 +62,12 @@ describe('Auto-Update Notification Banner, Stable/Dev Channel Switcher & Public 
 
     wrap(<UpdateNotificationBanner />);
     await waitFor(() => {
-      expect(screen.getByText(/New Update Ready: v0.9.0-rc.1/i)).toBeInTheDocument();
+      expect(screen.getByText(/New Update Ready: v1.2.0-rc.1/i)).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Update Now/i }));
     await waitFor(() => {
-      expect(dlSpy).toHaveBeenCalledWith(NEWER_RC_RELEASE.latest.android.url, '0.9.0-rc.1');
+      expect(dlSpy).toHaveBeenCalledWith(NEWER_RC_RELEASE.latest.android.url, '1.2.0-rc.1');
     });
   });
 
@@ -83,14 +83,14 @@ describe('Auto-Update Notification Banner, Stable/Dev Channel Switcher & Public 
 
     wrap(<UpdateNotificationBanner />);
     await waitFor(() => {
-      expect(screen.getByText(/New Update Ready: v0.9.0-rc.1/i)).toBeInTheDocument();
+      expect(screen.getByText(/New Update Ready: v1.2.0-rc.1/i)).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Update Now/i }));
     await waitFor(() => {
       expect(invokeSpy).toHaveBeenCalledWith('download_and_launch_windows_update', {
         url: NEWER_RC_RELEASE.latest.windows.url,
-        versionLabel: '0.9.0-rc.1',
+        versionLabel: '1.2.0-rc.1',
       });
     });
   });
@@ -115,7 +115,7 @@ describe('Auto-Update Notification Banner, Stable/Dev Channel Switcher & Public 
     fireEvent.click(screen.getByRole('button', { name: /Development \(RC\)/i }));
     expect(localStorage.getItem(UPDATE_CHANNEL_STORAGE_KEY)).toBe('development');
     await waitFor(() => {
-      expect(screen.getByText(/Update available: v0.9.0-rc.1/i)).toBeInTheDocument();
+      expect(screen.getByText(/Update available: v1.2.0-rc.1/i)).toBeInTheDocument();
     });
   });
 

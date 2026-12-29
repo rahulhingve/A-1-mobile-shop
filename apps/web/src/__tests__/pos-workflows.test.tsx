@@ -424,4 +424,183 @@ describe('Core POS Workflows — Inventory, Billing, Khata, Repairs, Settings & 
       expect(screen.getByText(/Customer saved to directory/i)).toBeInTheDocument();
     });
   });
+
+  it('KhataPage ledger excludes cancelled/VOID invoices from active bill count and balance totals', async () => {
+    setMemoryCache('customers_list', [
+      {
+        id: 'c-ledger-1',
+        name: 'Demo Ledger Buyer',
+        phone: '9888877777',
+        address: 'Market Road',
+        gstin: '',
+        invoiceCount: 1,
+        totalBilledPaise: 1800000,
+        totalDuePaise: 800000,
+        nextDueDate: '2027-03-01',
+      },
+    ]);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/customers/c-ledger-1/ledger')) {
+        return new Response(
+          JSON.stringify({
+            customer: { id: 'c-ledger-1', name: 'Demo Ledger Buyer', phone: '9888877777', address: 'Market Road' },
+            totalBilledPaise: 1800000,
+            totalPaidPaise: 1000000,
+            totalDuePaise: 800000,
+            invoices: [
+              {
+                id: 'inv-active',
+                invoiceNo: 'INV-002',
+                billedAt: '2027-01-10T10:00:00.000Z',
+                grandTotalPaise: 1800000,
+                balanceDuePaise: 800000,
+                paymentStatus: 'PARTIAL',
+                udharDueDate: '2027-03-01',
+              },
+              {
+                id: 'inv-void',
+                invoiceNo: 'INV-001-VOID',
+                billedAt: '2027-01-09T10:00:00.000Z',
+                grandTotalPaise: 1200000,
+                balanceDuePaise: 0,
+                paymentStatus: 'VOID',
+                udharDueDate: '',
+              },
+            ],
+            payments: [{ id: 'p-1', method: 'CASH', amountPaise: 1000000, referenceNo: '', paidAt: '2027-01-10T10:00:00.000Z' }],
+            emiPlans: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ customers: [] }), { status: 200 });
+    });
+
+    wrap(<KhataPage settings={SHOP_SETTINGS} />);
+    fireEvent.click(screen.getByRole('button', { name: /Ledger/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Active Bills (1)')).toBeInTheDocument();
+      expect(screen.getByText('INV-002')).toBeInTheDocument();
+      expect(screen.queryByText('INV-001-VOID')).not.toBeInTheDocument();
+    });
+  });
+
+  it('BillingPosPage supports direct category billing (Cover / Second-Hand) without pre-adding to inventory', async () => {
+    setMemoryCache('inventory_units', []);
+    setMemoryCache('inventory_accessories', []);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inventory/units')) return new Response(JSON.stringify({ units: [] }), { status: 200 });
+      if (url.includes('/api/inventory/accessories')) return new Response(JSON.stringify({ accessories: [] }), { status: 200 });
+      return new Response(JSON.stringify({ customers: [] }), { status: 200 });
+    });
+
+    wrap(<BillingPosPage settings={SHOP_SETTINGS} online={true} onInvoiceCreated={vi.fn()} onOutboxChanged={vi.fn()} />);
+
+    // 1. Switch to Cover / Acc. category -> tap Back Cover preset -> enter price -> direct add
+    fireEvent.click(screen.getByRole('radio', { name: /Cover \/ Acc\./i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Back Cover$/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Rate \(₹\)/i), { target: { value: '250' } });
+    fireEvent.click(screen.getByRole('button', { name: /Add Cover \/ Accessory to Bill/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/3\. Bill Items \(1\)/i)).toBeInTheDocument();
+    });
+
+    // 2. Switch to Second-Hand category -> enter Brand, Model & Price -> direct add
+    fireEvent.click(screen.getByRole('radio', { name: /Second-Hand/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Redmi$/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Model Name \*/i), { target: { value: 'Note 10 Pro' } });
+    fireEvent.change(screen.getByPlaceholderText(/Selling Price \(₹\)/i), { target: { value: '7500' } });
+    fireEvent.click(screen.getByRole('button', { name: /Add Second-Hand Phone to Bill/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/3\. Bill Items \(2\)/i)).toBeInTheDocument();
+      expect(screen.getAllByText(/Redmi Note 10 Pro \(Second-Hand\)/i).length).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  it('InventoryPage Sold Inventory tab searches sold items by IMEI & customer name and opens bill', async () => {
+    const soldRows = [
+      {
+        id: 'si-1',
+        invoiceId: 'inv-sold-1',
+        invoiceNo: 'DEMO-0201',
+        billedAt: '2026-12-29T10:00:00.000Z',
+        paymentStatus: 'PAID',
+        customerId: 'c-1',
+        customerName: 'Demo Sold Buyer',
+        customerPhone: '9876543210',
+        itemKind: 'MOBILE',
+        saleCategory: 'NEW_MOBILE' as const,
+        description: 'Vivo Y28 5G',
+        brand: 'Vivo',
+        model: 'Y28 5G',
+        color: 'Black',
+        ramStorage: '6/128',
+        imei1: VALID_IMEI,
+        imei2: '',
+        serialNo: '',
+        qty: 1,
+        unitRatePaise: 1400000,
+        lineTotalPaise: 1400000,
+        directSale: true,
+      },
+      {
+        id: 'si-2',
+        invoiceId: 'inv-sold-2',
+        invoiceNo: 'DEMO-0202',
+        billedAt: '2026-12-29T11:00:00.000Z',
+        paymentStatus: 'PAID',
+        customerId: 'c-2',
+        customerName: 'Another Buyer',
+        customerPhone: '9111122222',
+        itemKind: 'ACCESSORY',
+        saleCategory: 'ACCESSORY' as const,
+        description: 'Tempered Glass',
+        brand: '',
+        model: '',
+        color: '',
+        ramStorage: '',
+        imei1: '',
+        imei2: '',
+        serialNo: '',
+        qty: 1,
+        unitRatePaise: 15000,
+        lineTotalPaise: 15000,
+        directSale: true,
+      },
+    ];
+    setMemoryCache('inventory_units', []);
+    setMemoryCache('inventory_accessories', []);
+    setMemoryCache('inventory_sold', soldRows);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inventory/sold')) return new Response(JSON.stringify({ items: soldRows }), { status: 200 });
+      if (url.includes('/api/inventory/units')) return new Response(JSON.stringify({ units: [] }), { status: 200 });
+      return new Response(JSON.stringify({ accessories: [] }), { status: 200 });
+    });
+
+    const onOpenInvoice = vi.fn();
+    wrap(<InventoryPage user={OWNER_USER} onOpenInvoice={onOpenInvoice} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Sold Inventory \(2\)/i }));
+    expect(screen.getByText('Vivo Y28 5G')).toBeInTheDocument();
+    expect(screen.getByText('Tempered Glass')).toBeInTheDocument();
+
+    // Search by IMEI filters cleanly to Vivo Y28 5G only
+    fireEvent.change(screen.getByPlaceholderText(/Search sold by name, phone, model, IMEI/i), {
+      target: { value: VALID_IMEI },
+    });
+    expect(screen.getByText('Vivo Y28 5G')).toBeInTheDocument();
+    expect(screen.queryByText('Tempered Glass')).not.toBeInTheDocument();
+
+    // Clicking "Bill" button opens original invoice
+    fireEvent.click(screen.getByRole('button', { name: /Bill/i }));
+    expect(onOpenInvoice).toHaveBeenCalledWith('inv-sold-1');
+  });
 });

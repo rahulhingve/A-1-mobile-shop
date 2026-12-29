@@ -10,6 +10,12 @@ export function setMemoryCache<T>(key: string, value: T): void {
   memoryStore.set(key, value);
 }
 
+export function invalidateMemoryCache(...keys: string[]): void {
+  for (const key of keys) {
+    memoryStore.delete(key);
+  }
+}
+
 export function clearAllMemoryCache(): void {
   memoryStore.clear();
 }

@@ -530,7 +530,15 @@ const AuthenticatedPosApp: React.FC = () => {
             />
           )}
           {tab === 'inventory' && (
-            <InventoryPage user={user} relayedScan={relayedScan?.target === 'INVENTORY' ? relayedScan : null} />
+            <InventoryPage
+              user={user}
+              relayedScan={relayedScan?.target === 'INVENTORY' ? relayedScan : null}
+              onOpenInvoice={(id) => {
+                setOpenFullInvoice(null);
+                setOpenInvoiceId(id);
+                setTab('invoices');
+              }}
+            />
           )}
           {tab === 'khata' && <KhataPage settings={settings} />}
           {tab === 'repairs' && <RepairsPage settings={settings} />}

@@ -753,4 +753,271 @@ describe('API Cyber-Security, RBAC Isolation, Performance & End-to-End Business 
     expect(editRes.status).toBe(200);
     expect((await editRes.json()).customer.notes).toBe('VIP repeat buyer');
   });
+
+  it('excludes VOID/cancelled bills, their payments & EMI plans from Customer Ledger and Dashboard Cash/UPI', async () => {
+    const owner = await bootstrapOwner();
+
+    // Add 2 mobile units in stock
+    const u1Res = await app.request('/api/inventory/units', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        unitType: 'NEW',
+        brand: 'DemoBrand',
+        model: 'LedgerPhone 1',
+        color: 'Black',
+        ramStorage: '8/128',
+        imei1: makeValidImei('35426700000011'),
+        purchasePricePaise: 1000000,
+        sellingPricePaise: 1200000,
+      }),
+    });
+    expect(u1Res.status).toBe(201);
+    const u1Id = (await u1Res.json()).unit.id as string;
+
+    const u2Res = await app.request('/api/inventory/units', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        unitType: 'NEW',
+        brand: 'DemoBrand',
+        model: 'LedgerPhone 2',
+        color: 'Blue',
+        ramStorage: '8/256',
+        imei1: makeValidImei('35426700000022'),
+        purchasePricePaise: 1500000,
+        sellingPricePaise: 1800000,
+      }),
+    });
+    expect(u2Res.status).toBe(201);
+    const u2Id = (await u2Res.json()).unit.id as string;
+
+    // Bill #1 (will be VOIDED): ₹12,000 total, ₹4,000 UPI paid, ₹8,000 balance with 2-month EMI
+    const inv1Res = await app.request('/api/invoices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        customer: { name: 'Demo Ledger Customer', phone: '9888877777', address: 'Main Street' },
+        isGstInvoice: false,
+        items: [
+          {
+            itemKind: 'MOBILE',
+            inventoryUnitId: u1Id,
+            description: 'DemoBrand LedgerPhone 1',
+            qty: 1,
+            unitRatePaise: 1200000,
+            gstRatePercent: 0,
+          },
+        ],
+        payments: [{ method: 'UPI', amountPaise: 400000, referenceNo: 'UTR-CANCEL' }],
+        udharDueDate: '2027-02-01',
+        emiPlan: { installmentCount: 2, firstDueDate: '2027-02-01' },
+      }),
+    });
+    expect(inv1Res.status).toBe(201);
+    const inv1Body = await inv1Res.json();
+    const inv1Id = inv1Body.invoice.id as string;
+    const customerId = inv1Body.fullInvoice.customer.id as string;
+
+    // Bill #2 (remains ACTIVE): ₹18,000 total, ₹10,000 CASH paid, ₹8,000 Udhar due
+    const inv2Res = await app.request('/api/invoices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        customer: { id: customerId, name: 'Demo Ledger Customer', phone: '9888877777', address: 'Main Street' },
+        isGstInvoice: false,
+        items: [
+          {
+            itemKind: 'MOBILE',
+            inventoryUnitId: u2Id,
+            description: 'DemoBrand LedgerPhone 2',
+            qty: 1,
+            unitRatePaise: 1800000,
+            gstRatePercent: 0,
+          },
+        ],
+        payments: [{ method: 'CASH', amountPaise: 1000000 }],
+        udharDueDate: '2027-03-01',
+      }),
+    });
+    expect(inv2Res.status).toBe(201);
+
+    // Void / Cancel Bill #1
+    const voidRes = await app.request(`/api/invoices/${inv1Id}/void`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    expect(voidRes.status).toBe(200);
+
+    // 1. Customer Ledger MUST ONLY count active Bill #2 (zero trace of voided Bill #1, its ₹4,000 UPI, or its EMI!)
+    const ledgerRes = await app.request(`/api/customers/${customerId}/ledger`, {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    expect(ledgerRes.status).toBe(200);
+    const ledger = await ledgerRes.json();
+    expect(ledger.invoices).toHaveLength(1);
+    expect(ledger.payments).toHaveLength(1);
+    expect(ledger.payments[0].method).toBe('CASH');
+    expect(ledger.payments[0].amountPaise).toBe(1000000);
+    expect(ledger.emiPlans).toHaveLength(0);
+    expect(ledger.totalBilledPaise).toBe(1800000);
+    expect(ledger.totalPaidPaise).toBe(1000000);
+    expect(ledger.totalDuePaise).toBe(800000);
+
+    // 2. Customer Directory & Phone Lookup MUST exclude voided Bill #1
+    const lookupRes = await app.request('/api/customers/lookup?phone=9888877777', {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    const looked = (await lookupRes.json()).customer;
+    expect(looked.invoiceCount).toBe(1);
+    expect(looked.totalBilledPaise).toBe(1800000);
+    expect(looked.totalDuePaise).toBe(800000);
+
+    // 3. Dashboard Cash/UPI & Sales MUST exclude voided Bill #1's ₹4,000 UPI payment!
+    const dashRes = await app.request('/api/reports/dashboard', {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    const dash = (await dashRes.json()).stats;
+    expect(dash.todayInvoicesCount).toBe(1);
+    expect(dash.todaySalesPaise).toBe(1800000);
+    expect(dash.todayCashPaise).toBe(1000000);
+    expect(dash.todayUpiPaise).toBe(0);
+    expect(dash.totalUdharOutstandingPaise).toBe(800000);
+  });
+
+  it('supports direct counter billing without pre-adding inventory and searchable Sold Inventory with strict RBAC', async () => {
+    const owner = await bootstrapOwner();
+    const staff = await createAndLoginStaff(owner.token);
+    const directImei = makeValidImei('35999888777666');
+
+    // Direct bill: New Mobile (with IMEI, never pre-added to stock) + Second-Hand Phone + Back Cover Accessory
+    const billRes = await app.request('/api/invoices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        customer: { name: 'Direct Buyer', phone: '9777766666', address: 'Market Square' },
+        isGstInvoice: false,
+        items: [
+          {
+            itemKind: 'MOBILE',
+            description: 'Vivo Y28 5G (Black 6/128)',
+            hsnCode: '8517',
+            qty: 1,
+            unitRatePaise: 1399900,
+            gstRatePercent: 18,
+            meta: {
+              brand: 'Vivo',
+              model: 'Y28 5G',
+              ramStorage: 'Black 6/128',
+              imei1: directImei,
+              unitType: 'NEW',
+              directSale: true,
+            },
+          },
+          {
+            itemKind: 'MOBILE',
+            description: 'Redmi Note 11 (Second-Hand)',
+            hsnCode: '8517',
+            qty: 1,
+            unitRatePaise: 650000,
+            gstRatePercent: 0,
+            meta: {
+              brand: 'Redmi',
+              model: 'Note 11',
+              unitType: 'SECONDHAND',
+              directSale: true,
+            },
+          },
+          {
+            itemKind: 'ACCESSORY',
+            description: 'Back Cover',
+            hsnCode: '8504',
+            qty: 2,
+            unitRatePaise: 15000,
+            gstRatePercent: 18,
+            meta: { category: 'ACCESSORY', directSale: true },
+          },
+        ],
+        payments: [{ method: 'CASH', amountPaise: 2079900 }],
+      }),
+    });
+    expect(billRes.status).toBe(201);
+    const createdBillId = (await billRes.json()).invoice.id as string;
+
+    // 1. Double-selling the exact same direct-billed IMEI MUST fail with 409 Conflict!
+    const dupRes = await app.request('/api/invoices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        customer: { name: 'Another Buyer', phone: '9777766661', address: 'Town' },
+        isGstInvoice: false,
+        items: [
+          {
+            itemKind: 'MOBILE',
+            description: 'Vivo Y28 5G Duplicate',
+            qty: 1,
+            unitRatePaise: 1399900,
+            gstRatePercent: 18,
+            meta: { brand: 'Vivo', model: 'Y28 5G', imei1: directImei, unitType: 'NEW', directSale: true },
+          },
+        ],
+        payments: [{ method: 'CASH', amountPaise: 1399900 }],
+      }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // 2. GET /api/inventory/sold returns all 3 sold items with accurate saleCategory & directSale flags
+    const soldAllRes = await app.request('/api/inventory/sold', {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    expect(soldAllRes.status).toBe(200);
+    const soldAll = await soldAllRes.json();
+    expect(soldAll.items).toHaveLength(3);
+    expect(soldAll.summary.totalQty).toBe(4);
+    expect(soldAll.summary.totalValuePaise).toBe(2079900);
+    expect(soldAll.items[0]).toHaveProperty('costSnapshotPaise');
+
+    // 3. Search Sold Inventory by IMEI, customer name & category
+    const byImei = await (
+      await app.request(`/api/inventory/sold?q=${directImei}`, {
+        headers: { Authorization: `Bearer ${owner.token}` },
+      })
+    ).json();
+    expect(byImei.items).toHaveLength(1);
+    expect(byImei.items[0].saleCategory).toBe('NEW_MOBILE');
+    expect(byImei.items[0].directSale).toBe(true);
+
+    const byCat = await (
+      await app.request('/api/inventory/sold?category=USED_MOBILE&q=Direct', {
+        headers: { Authorization: `Bearer ${owner.token}` },
+      })
+    ).json();
+    expect(byCat.items).toHaveLength(1);
+    expect(byCat.items[0].description).toContain('Redmi Note 11');
+
+    // 4. STRICT RBAC: STAFF calling /api/inventory/sold MUST NOT receive costSnapshotPaise
+    const staffSold = await (
+      await app.request('/api/inventory/sold', {
+        headers: { Authorization: `Bearer ${staff.token}` },
+      })
+    ).json();
+    expect(staffSold.items).toHaveLength(3);
+    for (const row of staffSold.items) {
+      expect(row).not.toHaveProperty('costSnapshotPaise');
+    }
+
+    // 5. Voiding the bill immediately removes all items from Sold Inventory!
+    const voidRes = await app.request(`/api/invoices/${createdBillId}/void`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    expect(voidRes.status).toBe(200);
+
+    const soldAfterVoid = await (
+      await app.request('/api/inventory/sold', {
+        headers: { Authorization: `Bearer ${owner.token}` },
+      })
+    ).json();
+    expect(soldAfterVoid.items).toHaveLength(0);
+  });
 });

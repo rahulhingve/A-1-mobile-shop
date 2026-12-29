@@ -151,12 +151,17 @@ export const InvoiceLineInputSchema = z.object({
   gstRatePercent: z.number().int().min(0).max(28).default(18),
   meta: z
     .object({
-      brand: z.string().optional(),
-      model: z.string().optional(),
-      color: z.string().optional(),
-      ramStorage: z.string().optional(),
-      imei1: z.string().optional(),
-      imei2: z.string().optional(),
+      brand: z.string().max(80).optional(),
+      model: z.string().max(100).optional(),
+      color: z.string().max(50).optional(),
+      ramStorage: z.string().max(50).optional(),
+      imei1: z.string().max(20).optional(),
+      imei2: z.string().max(20).optional(),
+      serialNo: z.string().max(64).optional(),
+      unitType: z.enum(['NEW', 'SECONDHAND', 'EXCHANGE']).optional(),
+      category: z.string().max(40).optional(),
+      conditionNotes: z.string().max(300).optional(),
+      directSale: z.boolean().optional(),
       warrantyMonths: z.number().int().optional(),
       exchangeSellerIdProofKey: z.string().optional(),
     })

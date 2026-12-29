@@ -198,6 +198,32 @@ export interface AccessoryDTO {
   lowStockThreshold: number;
 }
 
+export interface SoldInventoryItemDTO {
+  id: string;
+  invoiceId: string;
+  invoiceNo: string;
+  billedAt: string;
+  paymentStatus: string;
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+  itemKind: string;
+  saleCategory: 'NEW_MOBILE' | 'USED_MOBILE' | 'ACCESSORY' | 'SERVICE';
+  description: string;
+  brand: string;
+  model: string;
+  color: string;
+  ramStorage: string;
+  imei1: string;
+  imei2: string;
+  serialNo: string;
+  qty: number;
+  unitRatePaise: number;
+  lineTotalPaise: number;
+  directSale: boolean;
+  costSnapshotPaise?: number;
+}
+
 export interface CustomerSummaryDTO {
   id: string;
   name: string;

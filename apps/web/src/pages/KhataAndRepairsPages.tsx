@@ -8,8 +8,19 @@ import { ActionButton, TableSkeleton, useToast } from '../components/UiPrimitive
 
 interface LedgerResponse {
   customer: { id: string; name: string; phone: string; address: string; gstin?: string; notes?: string };
+  totalBilledPaise?: number;
+  totalPaidPaise?: number;
   totalDuePaise: number;
-  invoices: Array<{ id: string; invoiceNo: string; grandTotalPaise: number; balanceDuePaise: number; paymentStatus: string; udharDueDate: string }>;
+  invoices: Array<{
+    id: string;
+    invoiceNo: string;
+    billedAt?: string;
+    grandTotalPaise: number;
+    paidTotalPaise?: number;
+    balanceDuePaise: number;
+    paymentStatus: string;
+    udharDueDate: string;
+  }>;
   payments: Array<{ id: string; method: string; amountPaise: number; referenceNo: string; paidAt: string }>;
   emiPlans: Array<{
     id: string;
@@ -73,8 +84,16 @@ export const KhataPage: React.FC<{ settings: ShopSettingsDTO }> = ({ settings })
     setLoadingLedgerId(id);
     try {
       const res = await apiFetch<LedgerResponse>(`/api/customers/${id}/ledger`);
-      setSelected(res);
-      const firstDue = res.invoices.find((i) => i.balanceDuePaise > 0);
+      const activeInvoices = res.invoices.filter((i) => i.paymentStatus !== 'VOID');
+      const normalized: LedgerResponse = {
+        ...res,
+        invoices: activeInvoices,
+        totalDuePaise: activeInvoices.reduce((sum, i) => sum + i.balanceDuePaise, 0),
+        totalBilledPaise: res.totalBilledPaise ?? activeInvoices.reduce((sum, i) => sum + i.grandTotalPaise, 0),
+        totalPaidPaise: res.totalPaidPaise ?? res.payments.reduce((sum, p) => sum + p.amountPaise, 0),
+      };
+      setSelected(normalized);
+      const firstDue = activeInvoices.find((i) => i.balanceDuePaise > 0);
       setPayInvoiceId(firstDue?.id ?? '');
       setPayAmountRupees(firstDue ? String((firstDue.balanceDuePaise / 100).toFixed(2)) : '');
     } catch (err) {
@@ -403,6 +422,30 @@ export const KhataPage: React.FC<{ settings: ShopSettingsDTO }> = ({ settings })
                 </div>
               </div>
 
+              {/* Active Ledger Totals (Cancelled/Void bills excluded) */}
+              <div className="grid grid-cols-3 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-center text-xs dark:border-slate-800 dark:bg-slate-900/70">
+                <div>
+                  <div className="text-[10px] font-semibold uppercase text-slate-500 dark:text-slate-400">Active Bills</div>
+                  <div className="font-mono-num font-bold text-slate-900 dark:text-white">{selected.invoices.length}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] font-semibold uppercase text-slate-500 dark:text-slate-400">Billed</div>
+                  <div className="font-mono-num font-bold text-slate-900 dark:text-white">
+                    {formatINR(
+                      selected.totalBilledPaise ?? selected.invoices.reduce((sum, i) => sum + i.grandTotalPaise, 0),
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] font-semibold uppercase text-slate-500 dark:text-slate-400">Paid</div>
+                  <div className="font-mono-num font-bold text-emerald-700 dark:text-emerald-400">
+                    {formatINR(
+                      selected.totalPaidPaise ?? selected.payments.reduce((sum, p) => sum + p.amountPaise, 0),
+                    )}
+                  </div>
+                </div>
+              </div>
+
               {error && !showCustModal && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/60 dark:text-rose-300">
                   {error}
@@ -421,7 +464,7 @@ export const KhataPage: React.FC<{ settings: ShopSettingsDTO }> = ({ settings })
                     className={`${INPUT_XS} w-full`}
                   >
                     {selected.invoices
-                      .filter((i) => i.balanceDuePaise > 0)
+                      .filter((i) => i.paymentStatus !== 'VOID' && i.balanceDuePaise > 0)
                       .map((i) => (
                         <option key={i.id} value={i.id}>
                           {i.invoiceNo} — Due {formatINR(i.balanceDuePaise)}
@@ -493,6 +536,38 @@ export const KhataPage: React.FC<{ settings: ShopSettingsDTO }> = ({ settings })
                       ))}
                     </div>
                   ))}
+                </div>
+              )}
+
+              {selected.invoices.length > 0 && (
+                <div>
+                  <div className="mb-1.5 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Active Bills ({selected.invoices.length})
+                  </div>
+                  <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 text-xs dark:divide-slate-800 dark:border-slate-800">
+                    {selected.invoices.slice(0, 6).map((inv) => (
+                      <div key={inv.id} className="flex items-center justify-between px-3 py-2">
+                        <div>
+                          <span className="font-mono-num font-bold text-slate-900 dark:text-slate-100">{inv.invoiceNo}</span>
+                          {inv.billedAt && (
+                            <span className="ml-2 text-[11px] text-slate-500 dark:text-slate-400">
+                              {inv.billedAt.slice(0, 10)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-right font-mono-num">
+                          <span className="font-bold text-slate-900 dark:text-slate-100">
+                            {formatINR(inv.grandTotalPaise)}
+                          </span>
+                          {inv.balanceDuePaise > 0 && (
+                            <span className="ml-2 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                              Due {formatINR(inv.balanceDuePaise)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 

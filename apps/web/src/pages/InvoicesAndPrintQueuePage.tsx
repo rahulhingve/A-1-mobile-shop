@@ -15,7 +15,7 @@ import {
   type PrintQueueJobDTO,
   type SessionUser,
 } from '../lib/api';
-import { getMemoryCache, readSwrCache, writeSwrCache } from '../lib/cache';
+import { getMemoryCache, invalidateMemoryCache, readSwrCache, writeSwrCache } from '../lib/cache';
 import {
   buildPublicBillUrl,
   copyTextToClipboard,
@@ -189,6 +189,7 @@ export const InvoicesAndPrintQueuePage: React.FC<Props> = ({
     try {
       await apiFetch(`/api/invoices/${id}/void`, { method: 'POST' });
       setActiveBill(null);
+      invalidateMemoryCache('customers_list', 'dashboard_stats', 'inventory_units', 'inventory_accessories', 'inventory_sold');
       toast.success('Invoice voided and stock restored.');
       await refresh();
     } catch (err) {

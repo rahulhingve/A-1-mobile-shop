@@ -273,9 +273,11 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
         args: [],
       },
       {
-        sql: `SELECT COALESCE(SUM(CASE WHEN method = 'CASH' THEN amount_paise ELSE 0 END), 0) AS today_cash,
-                     COALESCE(SUM(CASE WHEN method = 'UPI' THEN amount_paise ELSE 0 END), 0) AS today_upi
-              FROM payments WHERE paid_at LIKE ?`,
+        sql: `SELECT COALESCE(SUM(CASE WHEN p.method = 'CASH' THEN p.amount_paise ELSE 0 END), 0) AS today_cash,
+                     COALESCE(SUM(CASE WHEN p.method = 'UPI' THEN p.amount_paise ELSE 0 END), 0) AS today_upi
+              FROM payments p
+              LEFT JOIN invoices i ON i.id = p.invoice_id
+              WHERE p.paid_at LIKE ? AND (i.id IS NULL OR i.payment_status != 'VOID')`,
         args: [todayPattern],
       },
       {
@@ -426,7 +428,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   // =========================================================================
   // HEALTH & FIRST-RUN SETUP (ZERO HARDCODED SHOP DATA)
   // =========================================================================
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0-rc.8' }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: '1.0.0' }));
 
   // Auto-Update Manifest Proxy (Stable vs Development RC channels — cached 5 min, zero secrets!)
   app.get('/api/app-updates/latest', async (c) => {
@@ -1043,6 +1045,124 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
     return c.json({ ok: true, stockQty: nextQty });
   });
 
+  // Sold Inventory Ledger: every active (non-VOID) sold mobile, second-hand phone, accessory & direct-billed item!
+  app.get('/api/inventory/sold', requireAuth, async (c) => {
+    const role = c.get('user').role;
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const qDigits = q.replace(/\D/g, '');
+    const categoryFilter = (c.req.query('category') ?? 'ALL').toUpperCase();
+
+    const rows = await db
+      .select({
+        item: schema.invoiceItems,
+        invoiceId: schema.invoices.id,
+        invoiceNo: schema.invoices.invoiceNo,
+        billedAt: schema.invoices.billedAt,
+        paymentStatus: schema.invoices.paymentStatus,
+        customerId: schema.customers.id,
+        customerName: schema.customers.name,
+        customerPhone: schema.customers.phone,
+        unitType: schema.inventoryUnits.unitType,
+        unitBrand: schema.inventoryUnits.brand,
+        unitModel: schema.inventoryUnits.model,
+        unitColor: schema.inventoryUnits.color,
+        unitRamStorage: schema.inventoryUnits.ramStorage,
+        unitImei1: schema.inventoryUnits.imei1,
+        unitImei2: schema.inventoryUnits.imei2,
+        unitSerialNo: schema.inventoryUnits.serialNo,
+        unitSupplierName: schema.inventoryUnits.supplierName,
+      })
+      .from(schema.invoiceItems)
+      .innerJoin(schema.invoices, eq(schema.invoiceItems.invoiceId, schema.invoices.id))
+      .innerJoin(schema.customers, eq(schema.invoices.customerId, schema.customers.id))
+      .leftJoin(schema.inventoryUnits, eq(schema.invoiceItems.inventoryUnitId, schema.inventoryUnits.id))
+      .orderBy(desc(schema.invoices.billedAt))
+      .limit(500);
+
+    const mapped = rows
+      .filter((r) => r.paymentStatus !== 'VOID' && r.item.itemKind !== 'EXCHANGE_CREDIT')
+      .map((r) => {
+        let meta: Record<string, unknown> = {};
+        try {
+          meta = JSON.parse(r.item.metaJson || '{}') as Record<string, unknown>;
+        } catch {
+          meta = {};
+        }
+
+        const resolvedUnitType = String(r.unitType || meta.unitType || '').toUpperCase();
+        let saleCategory: 'NEW_MOBILE' | 'USED_MOBILE' | 'ACCESSORY' | 'SERVICE';
+        if (r.item.itemKind === 'MOBILE') {
+          saleCategory =
+            resolvedUnitType === 'SECONDHAND' || resolvedUnitType === 'EXCHANGE' ? 'USED_MOBILE' : 'NEW_MOBILE';
+        } else if (r.item.itemKind === 'ACCESSORY') {
+          saleCategory = 'ACCESSORY';
+        } else {
+          saleCategory = 'SERVICE';
+        }
+
+        const brand = r.unitBrand || (typeof meta.brand === 'string' ? meta.brand : '');
+        const model = r.unitModel || (typeof meta.model === 'string' ? meta.model : '');
+        const color = r.unitColor || (typeof meta.color === 'string' ? meta.color : '');
+        const ramStorage = r.unitRamStorage || (typeof meta.ramStorage === 'string' ? meta.ramStorage : '');
+        const imei1 = r.unitImei1 || (typeof meta.imei1 === 'string' ? meta.imei1 : '');
+        const imei2 = r.unitImei2 || (typeof meta.imei2 === 'string' ? meta.imei2 : '');
+        const serialNo = r.unitSerialNo || (typeof meta.serialNo === 'string' ? meta.serialNo : '');
+        const directSale = Boolean(meta.directSale) || r.unitSupplierName === 'Direct Counter Sale' || (!r.item.inventoryUnitId && !r.item.accessoryId);
+
+        const base = {
+          id: r.item.id,
+          invoiceId: r.invoiceId,
+          invoiceNo: r.invoiceNo,
+          billedAt: r.billedAt,
+          paymentStatus: r.paymentStatus,
+          customerId: r.customerId,
+          customerName: r.customerName,
+          customerPhone: r.customerPhone,
+          itemKind: r.item.itemKind,
+          saleCategory,
+          description: r.item.description,
+          brand,
+          model,
+          color,
+          ramStorage,
+          imei1,
+          imei2,
+          serialNo,
+          qty: r.item.qty,
+          unitRatePaise: r.item.unitRatePaise,
+          lineTotalPaise: r.item.lineTotalPaise,
+          directSale,
+        };
+
+        return role === 'OWNER' ? { ...base, costSnapshotPaise: r.item.costSnapshotPaise } : base;
+      })
+      .filter((row) => {
+        if (categoryFilter !== 'ALL' && row.saleCategory !== categoryFilter) return false;
+        if (!q) return true;
+        return (
+          row.description.toLowerCase().includes(q) ||
+          row.brand.toLowerCase().includes(q) ||
+          row.model.toLowerCase().includes(q) ||
+          row.customerName.toLowerCase().includes(q) ||
+          row.invoiceNo.toLowerCase().includes(q) ||
+          row.imei1.toLowerCase().includes(q) ||
+          row.imei2.toLowerCase().includes(q) ||
+          row.serialNo.toLowerCase().includes(q) ||
+          (qDigits.length >= 3 &&
+            (row.customerPhone.includes(qDigits) || row.imei1.includes(qDigits) || row.imei2.includes(qDigits)))
+        );
+      });
+
+    return c.json({
+      items: mapped,
+      summary: {
+        totalCount: mapped.length,
+        totalQty: mapped.reduce((s, item) => s + item.qty, 0),
+        totalValuePaise: mapped.reduce((s, item) => s + item.lineTotalPaise, 0),
+      },
+    });
+  });
+
   // =========================================================================
   // BILLING / INVOICES (ATOMIC TRANSACTION + EXCHANGE + UDHAR + EMI + PRINT QUEUE)
   // =========================================================================
@@ -1219,13 +1339,15 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
             .where(eq(schema.shopSettings.id, 1));
         }
 
-        // 3. Validate & lock inventory stock atomically (Double-sell IMEI protection!)
+        // 3. Validate & lock inventory stock atomically (Double-sell IMEI protection + Direct Counter Sale!)
         let firstSoldMobileUnitId: string | null = null;
         const costSnapshots: number[] = [];
+        const resolvedUnitIds: Array<string | null> = [];
 
         for (let i = 0; i < d.items.length; i++) {
           const item = d.items[i]!;
           let costSnap = 0;
+          let resolvedUnitId: string | null = item.inventoryUnitId ?? null;
 
           if (item.itemKind === 'MOBILE' && item.inventoryUnitId) {
             const uRows = await tx
@@ -1246,7 +1368,60 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
               throw new Error(`CONFLICT:IMEI ${u.imei1} was sold concurrently`);
             }
             costSnap = u.purchasePricePaise;
+            resolvedUnitId = u.id;
             if (!firstSoldMobileUnitId) firstSoldMobileUnitId = u.id;
+          } else if (item.itemKind === 'MOBILE' && !item.inventoryUnitId) {
+            // Direct Counter Mobile Sale (without pre-adding to inventory!)
+            const directImei = (item.meta?.imei1 ?? '').replace(/\D/g, '');
+            if (directImei.length === 15) {
+              const existingRows = await tx
+                .select()
+                .from(schema.inventoryUnits)
+                .where(eq(schema.inventoryUnits.imei1, directImei))
+                .limit(1);
+              const existing = existingRows[0];
+              if (existing) {
+                if (existing.status === 'SOLD') {
+                  throw new Error(`CONFLICT:IMEI ${directImei} is already SOLD`);
+                }
+                await tx
+                  .update(schema.inventoryUnits)
+                  .set({ status: 'SOLD', sellingPricePaise: item.unitRatePaise, updatedAt: now })
+                  .where(eq(schema.inventoryUnits.id, existing.id));
+                costSnap = existing.purchasePricePaise;
+                resolvedUnitId = existing.id;
+              } else {
+                const autoUnitId = newId();
+                const directUnitType = item.meta?.unitType === 'SECONDHAND' ? 'SECONDHAND' : 'NEW';
+                await tx.insert(schema.inventoryUnits).values({
+                  id: autoUnitId,
+                  unitType: directUnitType,
+                  brand: (item.meta?.brand || item.description.split(' ')[0] || 'Mobile').slice(0, 60),
+                  model: (item.meta?.model || item.description).slice(0, 80),
+                  color: item.meta?.color || '',
+                  ramStorage: item.meta?.ramStorage || '',
+                  imei1: directImei,
+                  imei2: (item.meta?.imei2 ?? '').replace(/\D/g, '').slice(0, 15),
+                  serialNo: item.meta?.serialNo || '',
+                  hsnCode: item.hsnCode || '8517',
+                  supplierName: 'Direct Counter Sale',
+                  supplierInvoiceNo: finalInvoiceNo,
+                  purchasePricePaise: 0,
+                  sellingPricePaise: item.unitRatePaise,
+                  warrantyMonths: item.meta?.warrantyMonths ?? (directUnitType === 'SECONDHAND' ? 0 : 12),
+                  conditionNotes: item.meta?.conditionNotes || '',
+                  buybackCustomerId: null,
+                  buybackIdProofKey: null,
+                  status: 'SOLD',
+                  mdmEligible: 0,
+                  mdmDeviceId: null,
+                  createdAt: now,
+                  updatedAt: now,
+                });
+                resolvedUnitId = autoUnitId;
+              }
+              if (!firstSoldMobileUnitId && resolvedUnitId) firstSoldMobileUnitId = resolvedUnitId;
+            }
           } else if (item.itemKind === 'ACCESSORY' && item.accessoryId) {
             const aRows = await tx
               .select()
@@ -1302,6 +1477,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
             }
           }
           costSnapshots.push(costSnap);
+          resolvedUnitIds.push(resolvedUnitId);
         }
 
         // 4. Insert Invoice Header
@@ -1347,7 +1523,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
             id: newId(),
             invoiceId,
             itemKind: computed.itemKind,
-            inventoryUnitId: rawItem.inventoryUnitId ?? null,
+            inventoryUnitId: resolvedUnitIds[i] ?? rawItem.inventoryUnitId ?? null,
             accessoryId: rawItem.accessoryId ?? null,
             description: rawItem.description,
             metaJson: JSON.stringify(rawItem.meta ?? {}),
@@ -1558,17 +1734,53 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       const items = await tx.select().from(schema.invoiceItems).where(eq(schema.invoiceItems.invoiceId, id));
       for (const it of items) {
         if (it.itemKind === 'MOBILE' && it.inventoryUnitId) {
-          await tx
-            .update(schema.inventoryUnits)
-            .set({ status: 'IN_STOCK', updatedAt: now })
-            .where(eq(schema.inventoryUnits.id, it.inventoryUnitId));
+          const uRow = (
+            await tx.select().from(schema.inventoryUnits).where(eq(schema.inventoryUnits.id, it.inventoryUnitId)).limit(1)
+          )[0];
+          if (uRow) {
+            await tx
+              .update(schema.inventoryUnits)
+              .set({
+                status: uRow.supplierName === 'Direct Counter Sale' ? 'RETURNED' : 'IN_STOCK',
+                updatedAt: now,
+              })
+              .where(eq(schema.inventoryUnits.id, uRow.id));
+          }
         } else if (it.itemKind === 'ACCESSORY' && it.accessoryId) {
           await tx
             .update(schema.inventoryAccessories)
             .set({ stockQty: sql`${schema.inventoryAccessories.stockQty} + ${it.qty}`, updatedAt: now })
             .where(eq(schema.inventoryAccessories.id, it.accessoryId));
+        } else if (it.itemKind === 'EXCHANGE_CREDIT') {
+          await tx
+            .update(schema.inventoryUnits)
+            .set({ status: 'RETURNED', updatedAt: now })
+            .where(
+              and(
+                eq(schema.inventoryUnits.unitType, 'EXCHANGE'),
+                eq(schema.inventoryUnits.supplierInvoiceNo, inv.invoiceNo),
+                eq(schema.inventoryUnits.status, 'IN_STOCK'),
+              ),
+            );
         }
       }
+
+      // Cancel any Shop EMI plans & installments linked to this voided bill so they never count in ledger
+      const linkedEmis = await tx.select({ id: schema.emiPlans.id }).from(schema.emiPlans).where(eq(schema.emiPlans.invoiceId, id));
+      for (const plan of linkedEmis) {
+        await tx.update(schema.emiPlans).set({ status: 'CANCELLED' }).where(eq(schema.emiPlans.id, plan.id));
+        await tx
+          .update(schema.emiInstallments)
+          .set({ status: 'CANCELLED' })
+          .where(eq(schema.emiInstallments.emiPlanId, plan.id));
+      }
+
+      // Dismiss any pending print jobs for the voided invoice
+      await tx
+        .update(schema.printQueue)
+        .set({ status: 'DISMISSED' })
+        .where(and(eq(schema.printQueue.invoiceId, id), eq(schema.printQueue.status, 'PENDING')));
+
       await tx
         .update(schema.invoices)
         .set({ paymentStatus: 'VOID', balanceDuePaise: 0, updatedAt: now })
@@ -1909,23 +2121,31 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
       db.select().from(schema.repairJobs).where(eq(schema.repairJobs.customerId, customerId)).orderBy(desc(schema.repairJobs.createdAt)),
     ]);
 
+    const voidInvoiceIds = new Set(invs.filter((i) => i.paymentStatus === 'VOID').map((i) => i.id));
+    const activeInvoices = invs.filter((i) => i.paymentStatus !== 'VOID');
+    const activePayments = pays.filter((p) => !p.invoiceId || !voidInvoiceIds.has(p.invoiceId));
+    const activeEmis = emis.filter((e) => e.status !== 'CANCELLED' && (!e.invoiceId || !voidInvoiceIds.has(e.invoiceId)));
+
     const emiWithInstallments = await Promise.all(
-      emis.map(async (plan) => ({
+      activeEmis.map(async (plan) => ({
         ...plan,
-        installments: await db
-          .select()
-          .from(schema.emiInstallments)
-          .where(eq(schema.emiInstallments.emiPlanId, plan.id)),
+        installments: (
+          await db.select().from(schema.emiInstallments).where(eq(schema.emiInstallments.emiPlanId, plan.id))
+        ).filter((inst) => inst.status !== 'CANCELLED'),
       })),
     );
 
-    const totalDuePaise = invs.filter((i) => i.paymentStatus !== 'VOID').reduce((s, i) => s + i.balanceDuePaise, 0);
+    const totalBilledPaise = activeInvoices.reduce((s, i) => s + i.grandTotalPaise, 0);
+    const totalPaidPaise = activePayments.reduce((s, p) => s + p.amountPaise, 0);
+    const totalDuePaise = activeInvoices.reduce((s, i) => s + i.balanceDuePaise, 0);
 
     return c.json({
-      customer: { id: cust.id, name: cust.name, phone: cust.phone, address: cust.address, gstin: cust.gstin },
+      customer: { id: cust.id, name: cust.name, phone: cust.phone, address: cust.address, gstin: cust.gstin, notes: cust.notes },
+      totalBilledPaise,
+      totalPaidPaise,
       totalDuePaise,
-      invoices: invs,
-      payments: pays,
+      invoices: activeInvoices,
+      payments: activePayments,
       emiPlans: emiWithInstallments,
       repairs,
     });

@@ -10,7 +10,22 @@ import {
   type QrMode,
   type SignMode,
 } from '@pos/shared';
-import { ArrowLeftRight, Plus, Printer, Receipt, ScanBarcode, Search, Trash2, UserCheck, WifiOff } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Headphones,
+  Plus,
+  Printer,
+  Receipt,
+  RefreshCw,
+  ScanBarcode,
+  Search,
+  Smartphone,
+  Trash2,
+  UserCheck,
+  WifiOff,
+  Wrench,
+  Zap,
+} from 'lucide-react';
 import { CameraBarcodeScanner } from '../components/CameraBarcodeScanner';
 import { ActionButton, useToast } from '../components/UiPrimitives';
 import {
@@ -21,12 +36,44 @@ import {
   type MobileUnitDTO,
   type ShopSettingsDTO,
 } from '../lib/api';
-import { getMemoryCache, readSwrCache, writeSwrCache } from '../lib/cache';
+import { getMemoryCache, invalidateMemoryCache, readSwrCache, writeSwrCache } from '../lib/cache';
 import { queueOfflineInvoice } from '../lib/offline';
+
+type SaleCategory = 'NEW_MOBILE' | 'USED_MOBILE' | 'ACCESSORY' | 'SERVICE';
+
+const SALE_CATEGORIES: Array<{
+  id: SaleCategory;
+  label: string;
+  subtitle: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'NEW_MOBILE', label: 'New Mobile', subtitle: 'Brand-new handset', icon: Smartphone },
+  { id: 'USED_MOBILE', label: 'Second-Hand', subtitle: 'Used / exchange phone', icon: RefreshCw },
+  { id: 'ACCESSORY', label: 'Cover / Acc.', subtitle: 'Cover, glass, charger', icon: Headphones },
+  { id: 'SERVICE', label: 'Repair / Other', subtitle: 'Service or custom item', icon: Wrench },
+];
+
+const QUICK_BRANDS = ['Vivo', 'Oppo', 'Samsung', 'Redmi', 'Realme', 'iPhone', 'OnePlus', 'Poco'];
+const ACCESSORY_PRESETS = [
+  'Back Cover',
+  'Tempered Glass',
+  'Fast Charger',
+  'Data Cable',
+  'Earphones',
+  'Neckband / Buds',
+  'Power Bank',
+];
+const SERVICE_PRESETS = [
+  'Display Replacement',
+  'Battery Change',
+  'Charging Pin Repair',
+  'Software / Update',
+  'Speaker / Mic Fix',
+];
 
 interface CartLine {
   key: string;
-  itemKind: 'MOBILE' | 'ACCESSORY' | 'EXCHANGE_CREDIT' | 'CUSTOM';
+  itemKind: 'MOBILE' | 'ACCESSORY' | 'EXCHANGE_CREDIT' | 'REPAIR_LABOR' | 'CUSTOM';
   inventoryUnitId?: string;
   accessoryId?: string;
   description: string;
@@ -41,6 +88,10 @@ interface CartLine {
     ramStorage?: string;
     imei1?: string;
     imei2?: string;
+    unitType?: 'NEW' | 'SECONDHAND' | 'EXCHANGE';
+    category?: string;
+    conditionNotes?: string;
+    directSale?: boolean;
     warrantyMonths?: number;
   };
 }
@@ -70,7 +121,19 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
     () => !getMemoryCache<MobileUnitDTO[]>('inventory_units'),
   );
   const [stockSearch, setStockSearch] = useState('');
+  const [saleCategory, setSaleCategory] = useState<SaleCategory>('NEW_MOBILE');
   const [cart, setCart] = useState<CartLine[]>([]);
+
+  // Direct Quick Sale Form (bill without pre-adding to Inventory!)
+  const [directBrand, setDirectBrand] = useState('');
+  const [directModel, setDirectModel] = useState('');
+  const [directVariant, setDirectVariant] = useState('');
+  const [directImei1, setDirectImei1] = useState('');
+  const [directImei2, setDirectImei2] = useState('');
+  const [directCondition, setDirectCondition] = useState('');
+  const [directItemName, setDirectItemName] = useState('');
+  const [directQty, setDirectQty] = useState('1');
+  const [directPriceRupees, setDirectPriceRupees] = useState('');
 
   // Saved Customers Directory (0ms instant phone/name auto-fill!)
   const [savedCustomers, setSavedCustomers] = useState<CustomerSummaryDTO[]>(
@@ -115,7 +178,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [offlineBanner, setOfflineBanner] = useState('');
-  const [scannerMode, setScannerMode] = useState<'CART' | 'EXCHANGE' | null>(null);
+  const [scannerMode, setScannerMode] = useState<'CART' | 'EXCHANGE' | 'DIRECT_MOBILE' | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -272,7 +335,11 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
           );
           return;
         }
-        setError(`Scanned IMEI (${scan.imeis[0]}) is not in available IN_STOCK inventory. Add it to Inventory first.`);
+        // Not in inventory yet -> prefill Direct Mobile Sale form so counter staff can bill immediately!
+        setSaleCategory((prev) => (prev === 'USED_MOBILE' ? 'USED_MOBILE' : 'NEW_MOBILE'));
+        setDirectImei1(scan.imeis[0] ?? '');
+        if (scan.imeis[1]) setDirectImei2(scan.imeis[1]);
+        toast.info(`IMEI ${scan.imeis[0]} scanned! Enter Model & Price below to direct-bill without pre-adding to stock.`);
         return;
       }
 
@@ -336,11 +403,115 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
           ramStorage: u.ramStorage,
           imei1: u.imei1,
           imei2: u.imei2,
+          unitType: u.unitType,
           warrantyMonths: u.warrantyMonths,
         },
       },
     ]);
     setStockSearch('');
+  }
+
+  function addDirectSaleToCart() {
+    setError('');
+    const price = Number(directPriceRupees) || 0;
+    if (price <= 0) {
+      setError('Enter a valid selling price (₹) greater than 0.');
+      return;
+    }
+
+    if (saleCategory === 'NEW_MOBILE' || saleCategory === 'USED_MOBILE') {
+      const cleanBrand = directBrand.trim();
+      const cleanModel = directModel.trim();
+      if (!cleanModel && !cleanBrand) {
+        setError('Enter mobile Brand / Model to add to bill.');
+        return;
+      }
+      const cleanImei1 = directImei1.replace(/\D/g, '');
+      const cleanImei2 = directImei2.replace(/\D/g, '');
+      if (cleanImei1 && !isValidImei(cleanImei1)) {
+        setError('IMEI 1 must be a valid 15-digit IMEI (Luhn checksum failed), or leave blank for quick bill.');
+        return;
+      }
+      if (cleanImei2 && !isValidImei(cleanImei2)) {
+        setError('IMEI 2 must be a valid 15-digit IMEI, or leave blank.');
+        return;
+      }
+      if (cleanImei1 && cart.some((c) => c.meta?.imei1 === cleanImei1)) {
+        setError(`IMEI ${cleanImei1} is already in this bill.`);
+        return;
+      }
+
+      const isUsed = saleCategory === 'USED_MOBILE';
+      const titleParts = [cleanBrand, cleanModel].filter(Boolean).join(' ');
+      const suffixParts = [directVariant.trim(), isUsed ? 'Second-Hand' : ''].filter(Boolean).join(' • ');
+      const description = suffixParts ? `${titleParts} (${suffixParts})` : titleParts;
+
+      setCart((prev) => [
+        ...prev,
+        {
+          key: `direct-mob-${Date.now()}`,
+          itemKind: 'MOBILE',
+          description,
+          hsnCode: '8517',
+          qty: 1,
+          unitRatePaise: rupeesToPaise(price),
+          gstRatePercent: 18,
+          meta: {
+            brand: cleanBrand || titleParts.split(' ')[0],
+            model: cleanModel || titleParts,
+            ramStorage: directVariant.trim() || undefined,
+            imei1: cleanImei1 || undefined,
+            imei2: cleanImei2 || undefined,
+            unitType: isUsed ? 'SECONDHAND' : 'NEW',
+            conditionNotes: isUsed ? directCondition.trim() || 'Second-Hand Direct Sale' : undefined,
+            directSale: true,
+            warrantyMonths: isUsed ? 0 : 12,
+          },
+        },
+      ]);
+      setDirectBrand('');
+      setDirectModel('');
+      setDirectVariant('');
+      setDirectImei1('');
+      setDirectImei2('');
+      setDirectCondition('');
+      setDirectPriceRupees('');
+      toast.success(`Added ${description} to bill!`);
+      return;
+    }
+
+    const cleanName = directItemName.trim();
+    if (!cleanName) {
+      setError(
+        saleCategory === 'ACCESSORY'
+          ? 'Enter accessory name (e.g. Back Cover, Tempered Glass, Charger).'
+          : 'Enter repair / service or item description.',
+      );
+      return;
+    }
+    const qty = Math.max(1, Math.floor(Number(directQty) || 1));
+    const isAcc = saleCategory === 'ACCESSORY';
+
+    setCart((prev) => [
+      ...prev,
+      {
+        key: `direct-${saleCategory.toLowerCase()}-${Date.now()}`,
+        itemKind: isAcc ? 'ACCESSORY' : 'REPAIR_LABOR',
+        description: cleanName,
+        hsnCode: isAcc ? '8504' : '9987',
+        qty,
+        unitRatePaise: rupeesToPaise(price),
+        gstRatePercent: 18,
+        meta: {
+          category: isAcc ? 'ACCESSORY' : 'SERVICE',
+          directSale: true,
+        },
+      },
+    ]);
+    setDirectItemName('');
+    setDirectQty('1');
+    setDirectPriceRupees('');
+    toast.success(`Added ${cleanName} to bill!`);
   }
 
   function addAccessoryToCart(a: AccessoryDTO) {
@@ -471,11 +642,12 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
         body: JSON.stringify(payload),
       });
 
-      // Remove sold mobile units immediately from local SWR cache
+      // Remove sold mobile units immediately from local SWR cache & invalidate sold/dashboard caches
       const soldUnitIds = new Set(cart.map((c) => c.inventoryUnitId).filter(Boolean));
       if (soldUnitIds.size > 0) {
         setUnits((prev) => prev.filter((u) => !soldUnitIds.has(u.id)));
       }
+      invalidateMemoryCache('inventory_sold', 'dashboard_stats', 'inventory_units');
 
       setCart([]);
       setCustName('');
@@ -509,6 +681,13 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
   }
 
   const q = stockSearch.trim().toLowerCase();
+  const categoryUnits = units.filter((u) =>
+    saleCategory === 'NEW_MOBILE'
+      ? u.unitType === 'NEW'
+      : saleCategory === 'USED_MOBILE'
+        ? u.unitType !== 'NEW'
+        : false,
+  );
   const matchedUnits = q
     ? units
         .filter(
@@ -518,10 +697,12 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
             u.model.toLowerCase().includes(q),
         )
         .slice(0, 6)
-    : units.slice(0, 4);
+    : categoryUnits.slice(0, 4);
   const matchedAccs = q
     ? accessories.filter((a) => a.name.toLowerCase().includes(q) || a.sku.toLowerCase().includes(q)).slice(0, 6)
-    : accessories.slice(0, 4);
+    : saleCategory === 'ACCESSORY'
+      ? accessories.slice(0, 6)
+      : [];
 
   return (
     <form onSubmit={handleCreateBill} className="grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -644,11 +825,16 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
           )}
         </div>
 
-        {/* Stock Search & Quick Pick */}
+        {/* What Are You Selling? Category Picker + Direct Quick Sale + In-Stock Picker */}
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              2. Add Mobiles or Accessories
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                2. What Are You Selling? (Stock or Direct Bill)
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Choose item type to bill directly — no need to pre-add into Inventory!
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -657,7 +843,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                 className="btn-brand inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold"
               >
                 <ScanBarcode className="h-3.5 w-3.5" />
-                Scan Box Barcode / QR
+                Scan Box / IMEI
               </button>
               <button
                 type="button"
@@ -670,23 +856,219 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
             </div>
           </div>
 
-          <div className="relative mb-3">
+          {/* 4-Tile Sale Category Selector */}
+          <div
+            role="radiogroup"
+            aria-label="Select what you are selling"
+            className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4"
+          >
+            {SALE_CATEGORIES.map((cat) => {
+              const Icon = cat.icon;
+              const active = saleCategory === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => {
+                    setSaleCategory(cat.id);
+                    setError('');
+                  }}
+                  className={`flex flex-col items-start rounded-xl border px-3 py-2.5 text-left transition ${
+                    active
+                      ? 'badge-brand shadow-sm ring-1 ring-[var(--brand)]'
+                      : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:border-slate-300 hover:bg-slate-100/70 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Icon className="mb-1 h-4 w-4 shrink-0" />
+                  <div className="text-xs font-bold leading-tight">{cat.label}</div>
+                  <div className="mt-0.5 text-[10px] opacity-75">{cat.subtitle}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Quick Direct Sale Form (Works even when Inventory is empty!) */}
+          <div className="mb-3 space-y-2.5 rounded-xl border border-blue-200/80 bg-blue-50/40 p-3 dark:border-blue-500/25 dark:bg-slate-900/80">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-blue-900 dark:text-blue-300">
+                <Zap className="h-3.5 w-3.5" />
+                {saleCategory === 'NEW_MOBILE'
+                  ? 'Direct New Mobile Sale (Skip Inventory)'
+                  : saleCategory === 'USED_MOBILE'
+                    ? 'Direct Second-Hand Phone Sale'
+                    : saleCategory === 'ACCESSORY'
+                      ? 'Direct Cover / Accessory Sale'
+                      : 'Direct Repair / Service / Custom Item'}
+              </span>
+            </div>
+
+            {saleCategory === 'NEW_MOBILE' || saleCategory === 'USED_MOBILE' ? (
+              <>
+                <div className="flex flex-wrap gap-1.5">
+                  {QUICK_BRANDS.map((b) => (
+                    <button
+                      key={b}
+                      type="button"
+                      onClick={() => setDirectBrand(b)}
+                      className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold transition ${
+                        directBrand.toLowerCase() === b.toLowerCase()
+                          ? 'border-blue-600 bg-blue-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      {b}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    value={directBrand}
+                    onChange={(e) => setDirectBrand(e.target.value)}
+                    placeholder="Brand (e.g. Vivo, Samsung)"
+                    className={INPUT_XS}
+                  />
+                  <input
+                    value={directModel}
+                    onChange={(e) => setDirectModel(e.target.value)}
+                    placeholder="Model Name * (e.g. Y28 5G)"
+                    className={INPUT_XS}
+                  />
+                  <input
+                    value={directVariant}
+                    onChange={(e) => setDirectVariant(e.target.value)}
+                    placeholder="Color / RAM-Storage (e.g. Black 6/128)"
+                    className={INPUT_XS}
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    step="0.01"
+                    value={directPriceRupees}
+                    onChange={(e) => setDirectPriceRupees(e.target.value)}
+                    placeholder="Selling Price (₹) *"
+                    className={`${INPUT_XS} font-mono-num`}
+                  />
+                  <div className="flex gap-1">
+                    <input
+                      maxLength={15}
+                      value={directImei1}
+                      onChange={(e) => setDirectImei1(e.target.value.replace(/\D/g, ''))}
+                      placeholder="IMEI 1 (15 digits, optional)"
+                      className={`${INPUT_XS} w-full font-mono-num`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setScannerMode('DIRECT_MOBILE')}
+                      title="Scan IMEI from box"
+                      className="rounded-lg border border-slate-300 bg-white px-2 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <ScanBarcode className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {saleCategory === 'USED_MOBILE' ? (
+                    <input
+                      value={directCondition}
+                      onChange={(e) => setDirectCondition(e.target.value)}
+                      placeholder="Condition / Box Note (Optional)"
+                      className={INPUT_XS}
+                    />
+                  ) : (
+                    <input
+                      maxLength={15}
+                      value={directImei2}
+                      onChange={(e) => setDirectImei2(e.target.value.replace(/\D/g, ''))}
+                      placeholder="IMEI 2 (Optional)"
+                      className={`${INPUT_XS} font-mono-num`}
+                    />
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex flex-wrap gap-1.5">
+                  {(saleCategory === 'ACCESSORY' ? ACCESSORY_PRESETS : SERVICE_PRESETS).map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setDirectItemName(preset)}
+                      className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold transition ${
+                        directItemName === preset
+                          ? 'border-blue-600 bg-blue-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                  <input
+                    value={directItemName}
+                    onChange={(e) => setDirectItemName(e.target.value)}
+                    placeholder={
+                      saleCategory === 'ACCESSORY'
+                        ? 'Accessory Name * (e.g. Silicone Back Cover)'
+                        : 'Repair / Service / Custom Item Name *'
+                    }
+                    className={`${INPUT_XS} sm:col-span-6`}
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    value={directQty}
+                    onChange={(e) => setDirectQty(e.target.value)}
+                    placeholder="Qty"
+                    className={`${INPUT_XS} font-mono-num sm:col-span-2`}
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    step="0.01"
+                    value={directPriceRupees}
+                    onChange={(e) => setDirectPriceRupees(e.target.value)}
+                    placeholder="Rate (₹) *"
+                    className={`${INPUT_XS} font-mono-num sm:col-span-4`}
+                  />
+                </div>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={addDirectSaleToCart}
+              className="btn-brand inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold shadow-sm"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {saleCategory === 'NEW_MOBILE'
+                ? 'Add New Mobile to Bill'
+                : saleCategory === 'USED_MOBILE'
+                  ? 'Add Second-Hand Phone to Bill'
+                  : saleCategory === 'ACCESSORY'
+                    ? 'Add Cover / Accessory to Bill'
+                    : 'Add Service / Item to Bill'}
+            </button>
+          </div>
+
+          {/* Search & Pick From Existing In-Stock Inventory */}
+          <div className="relative mb-2.5">
             <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
             <input
               value={stockSearch}
               onChange={(e) => setStockSearch(e.target.value)}
-              placeholder="Search in-stock mobile by IMEI, brand, model, or accessory name..."
+              placeholder="Or pick from in-stock inventory by IMEI, brand, model, or accessory..."
               className={`${INPUT_SM} w-full pl-9`}
             />
           </div>
 
           {loadingStock && matchedUnits.length === 0 && matchedAccs.length === 0 ? (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {[1, 2, 3, 4].map((i) => (
+              {[1, 2].map((i) => (
                 <div key={i} className="h-14 animate-pulse rounded-lg bg-slate-100 dark:bg-slate-800/70" />
               ))}
             </div>
-          ) : (
+          ) : matchedUnits.length > 0 || matchedAccs.length > 0 ? (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {matchedUnits.map((u) => (
                 <button
@@ -698,6 +1080,11 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                   <div className="min-w-0 pr-2">
                     <div className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">
                       {u.brand} {u.model}
+                      {u.unitType !== 'NEW' && (
+                        <span className="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                          {u.unitType}
+                        </span>
+                      )}
                     </div>
                     <div className="truncate font-mono-num text-[10.5px] text-slate-500 dark:text-slate-400">
                       IMEI: {u.imei1}
@@ -707,7 +1094,7 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                     <div className="font-mono-num text-xs font-bold text-slate-950 dark:text-white">
                       {formatINR(u.sellingPricePaise)}
                     </div>
-                    <span className="text-[10px] font-semibold text-blue-700 dark:text-blue-400">+ Add</span>
+                    <span className="text-[10px] font-semibold text-blue-700 dark:text-blue-400">+ Stock</span>
                   </div>
                 </button>
               ))}
@@ -726,10 +1113,14 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
                     <div className="font-mono-num text-xs font-bold text-slate-950 dark:text-white">
                       {formatINR(a.sellingPricePaise)}
                     </div>
-                    <span className="text-[10px] font-semibold text-blue-700 dark:text-blue-400">+ Add</span>
+                    <span className="text-[10px] font-semibold text-blue-700 dark:text-blue-400">+ Stock</span>
                   </div>
                 </button>
               ))}
+            </div>
+          ) : (
+            <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-center text-[11px] text-slate-400 dark:border-slate-800 dark:text-slate-500">
+              No matching pre-added stock for this category — use the Direct Sale form above to bill immediately!
             </div>
           )}
 
@@ -1139,7 +1530,13 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
 
       {scannerMode && (
         <CameraBarcodeScanner
-          title={scannerMode === 'EXCHANGE' ? 'Scan Old Exchange Phone IMEI' : 'Scan Box Barcode / QR to Add to Bill'}
+          title={
+            scannerMode === 'EXCHANGE'
+              ? 'Scan Old Exchange Phone IMEI'
+              : scannerMode === 'DIRECT_MOBILE'
+                ? 'Scan Mobile IMEI for Direct Bill'
+                : 'Scan Box Barcode / QR to Add to Bill'
+          }
           mode="single"
           relayTarget="BILLING"
           onResult={(scan) => {
@@ -1148,6 +1545,14 @@ export const BillingPosPage: React.FC<Props> = ({ settings, online, relayedScan,
             if (activeMode === 'EXCHANGE') {
               if (scan.imeis[0]) setExImei(scan.imeis[0]);
               else setError('Scanned code did not contain a valid 15-digit IMEI.');
+            } else if (activeMode === 'DIRECT_MOBILE') {
+              if (scan.imeis[0]) {
+                setDirectImei1(scan.imeis[0]);
+                if (scan.imeis[1]) setDirectImei2(scan.imeis[1]);
+                toast.success(`Scanned IMEI ${scan.imeis[0]} into direct bill form.`);
+              } else {
+                setError('Scanned code did not contain a valid 15-digit IMEI.');
+              }
             } else {
               handleScannedItemForCart(scan);
             }
