@@ -443,15 +443,22 @@ export const PublicBillPage: React.FC<{ token: string }> = ({ token }) => {
             {shop?.declarationText && (
               <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">{shop.declarationText}</p>
             )}
-            <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-3 dark:border-slate-800">
+            <div className="mt-3 flex items-end justify-between border-t border-slate-100 pt-3 dark:border-slate-800">
               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
                 <ShieldCheck className="h-3.5 w-3.5" /> Verified Digital Bill
               </span>
-              <div className="text-right">
+              <div className="flex flex-col items-center text-center">
+                <div className="mb-1 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                  For {shop?.shopName}
+                </div>
                 {invoice.signMode === 'DIGITAL' && signSrc && (
-                  <img src={signSrc} alt="Authorized Signatory" className="ml-auto mb-1 h-9 rounded bg-white px-1 object-contain" />
+                  <div className="mb-0.5 rounded bg-white px-2 py-0.5">
+                    <img src={signSrc} alt="Authorized Signatory" className="h-9 w-auto object-contain mix-blend-multiply" />
+                  </div>
                 )}
-                <div className="text-[11px] font-bold text-slate-900 dark:text-slate-100">For {shop?.shopName}</div>
+                <div className="w-full min-w-[130px] border-t border-slate-400 pt-1 text-[10.5px] font-bold text-slate-900 dark:border-slate-600 dark:text-slate-100">
+                  Authorized Signatory
+                </div>
               </div>
             </div>
           </div>
