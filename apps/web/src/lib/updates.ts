@@ -11,7 +11,7 @@ export const UPDATE_CHANNEL_STORAGE_KEY = 'pos_update_channel_v1';
 export const DISMISSED_UPDATE_KEY = 'pos_dismissed_update_ver_v1';
 
 export const CURRENT_APP_VERSION: string =
-  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0';
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.1';
 
 export function getDefaultUpdateChannel(currentVersion: string = CURRENT_APP_VERSION): UpdateChannel {
   return isPrereleaseVersion(currentVersion) ? 'development' : 'stable';

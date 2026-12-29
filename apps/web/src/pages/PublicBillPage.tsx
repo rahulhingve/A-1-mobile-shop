@@ -443,22 +443,42 @@ export const PublicBillPage: React.FC<{ token: string }> = ({ token }) => {
             {shop?.declarationText && (
               <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">{shop.declarationText}</p>
             )}
-            <div className="mt-3 flex items-end justify-between border-t border-slate-100 pt-3 dark:border-slate-800">
+            <div className="mt-3 flex items-end justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
                 <ShieldCheck className="h-3.5 w-3.5" /> Verified Digital Bill
               </span>
-              <div className="flex flex-col items-center text-center">
-                <div className="mb-1 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
-                  For {shop?.shopName}
-                </div>
-                {invoice.signMode === 'DIGITAL' && signSrc && (
-                  <div className="mb-0.5 rounded bg-white px-2 py-0.5">
-                    <img src={signSrc} alt="Authorized Signatory" className="h-9 w-auto object-contain mix-blend-multiply" />
+              <div className="mr-2 flex flex-col items-center text-center">
+                {invoice.signMode === 'DIGITAL' ? (
+                  <div
+                    className="relative w-[152px] overflow-visible rounded bg-white px-2.5 py-1.5 text-center"
+                    style={{
+                      border: '1.5px solid #1E3A8A',
+                      color: '#1E3A8A',
+                      boxShadow: 'inset 0 0 0 1px #1E3A8A40',
+                      transform: 'rotate(-1.5deg)',
+                    }}
+                  >
+                    <div className="truncate text-[8px] font-black uppercase tracking-[0.06em]">
+                      For {shop?.shopName}
+                    </div>
+                    <div className="relative my-0.5 flex h-[32px] w-full items-end justify-center">
+                      <div className="w-[94%] border-b border-[#1E3A8A]/70" />
+                      {signSrc && (
+                        <img
+                          src={signSrc}
+                          alt="Authorized Signatory"
+                          className="pointer-events-none absolute bottom-[2px] h-[32px] w-auto max-w-none object-contain mix-blend-multiply"
+                          style={{ transform: 'translateX(24px) rotate(-1.5deg)' }}
+                        />
+                      )}
+                    </div>
+                    <div className="text-[7.5px] font-black uppercase tracking-[0.16em]">PROPRIETOR</div>
+                  </div>
+                ) : (
+                  <div className="w-full min-w-[130px] border-t border-slate-400 pt-1 text-[10.5px] font-bold text-slate-900 dark:border-slate-600 dark:text-slate-100">
+                    For {shop?.shopName}
                   </div>
                 )}
-                <div className="w-full min-w-[130px] border-t border-slate-400 pt-1 text-[10.5px] font-bold text-slate-900 dark:border-slate-600 dark:text-slate-100">
-                  Authorized Signatory
-                </div>
               </div>
             </div>
           </div>

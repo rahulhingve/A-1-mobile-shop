@@ -638,56 +638,91 @@ export const InvoiceDocument: React.FC<InvoiceDocumentProps> = ({
               </div>
             </div>
 
-            {/* Signature & Stamp Block (Seal neatly above; Signature sits flush on top of the horizontal line — zero overlap!) */}
+            {/* Authentic Rubber-Stamp Seal + Signature Block (Crisp dark seal, sign sits on horizontal line & lightly crosses stamp border — zero obscured text!) */}
             <div
               className={`flex flex-1 flex-col items-center justify-between rounded-md bg-white text-center ${
                 isA5 ? 'p-2' : 'p-3'
               } ${signMode === 'MANUAL' ? 'border-2 border-dashed border-slate-400' : 'border border-slate-300'}`}
             >
-              <div className="flex w-full flex-col items-center gap-1">
-                <div className={`${isA5 ? 'text-[8.5px]' : 'text-[10.5px]'} font-extrabold uppercase tracking-wide text-slate-900`}>
-                  For {shop?.shopName || 'Mobile Shop'}
-                </div>
-                {signMode === 'DIGITAL' && (
+              {signMode === 'DIGITAL' ? (
+                <div className="my-auto flex w-full flex-col items-center justify-center py-0.5">
                   <div
-                    className={`pointer-events-none select-none rounded border font-black uppercase tracking-wider opacity-60 ${
-                      isA5 ? 'px-1.5 py-0.5 text-[5.8px]' : 'px-2 py-0.5 text-[7px]'
+                    className={`relative overflow-visible rounded-[4px] border-[1.5px] text-center ${
+                      isA5 ? 'w-[138px] px-2 py-1' : 'w-[172px] px-2.5 py-1.5'
                     }`}
-                    style={{ borderColor: accentTone, color: accentTone }}
+                    style={{
+                      borderColor: isBW ? '#111827' : isGold ? '#85530E' : '#1E3A8A',
+                      color: isBW ? '#111827' : isGold ? '#85530E' : '#1E3A8A',
+                      boxShadow: `inset 0 0 0 1px ${isBW ? '#11182740' : isGold ? '#85530E45' : '#1E3A8A40'}`,
+                      transform: 'rotate(-1.5deg)',
+                    }}
                   >
-                    ★ PROPRIETOR SEAL ★
-                  </div>
-                )}
-              </div>
+                    {/* Crisp Top Seal Title (100% Unobstructed) */}
+                    <div
+                      className={`truncate font-black uppercase tracking-[0.06em] ${
+                        isA5 ? 'text-[7px] leading-tight' : 'text-[9px] leading-tight'
+                      }`}
+                    >
+                      For {shop?.shopName || 'Mobile Shop'}
+                    </div>
 
-              <div className="mt-1 flex w-4/5 flex-col items-center">
-                {signMode === 'DIGITAL' ? (
-                  <div className={`flex w-full items-end justify-center pb-0.5 ${isA5 ? 'min-h-[30px]' : 'min-h-[44px]'}`}>
-                    {signSrc ? (
-                      <img
-                        src={signSrc}
-                        alt="Authorized Signatory"
-                        className={`w-auto max-w-full object-contain mix-blend-multiply ${isA5 ? 'h-7' : 'h-10'} ${
-                          isBW ? 'grayscale contrast-150' : ''
-                        }`}
+                    {/* Open Center Signing Zone: Horizontal Signature Line + Signature Resting Directly Above & Lightly Crossing Right Seal Border (~5px) */}
+                    <div
+                      className={`relative flex w-full items-end justify-center ${
+                        isA5 ? 'my-0.5 h-[28px]' : 'my-1 h-[40px]'
+                      }`}
+                    >
+                      <div
+                        className="w-[94%] border-b"
+                        style={{ borderColor: isBW ? '#11182780' : isGold ? '#85530E70' : '#1E3A8A70' }}
                       />
-                    ) : (
-                      <span className="pb-1 text-[8.5px] italic text-slate-400">Digitally Verified</span>
-                    )}
+                      {signSrc ? (
+                        <img
+                          src={signSrc}
+                          alt="Authorized Signatory"
+                          className={`pointer-events-none absolute bottom-[2px] w-auto max-w-none object-contain mix-blend-multiply ${
+                            isA5 ? 'h-[28px]' : 'h-[38px]'
+                          } ${isBW ? 'grayscale contrast-150' : ''}`}
+                          style={{ transform: 'translateX(24px) rotate(-1.5deg)' }}
+                        />
+                      ) : (
+                        <span
+                          className={`absolute bottom-[4px] italic opacity-75 ${
+                            isA5 ? 'text-[7px]' : 'text-[8.5px]'
+                          }`}
+                        >
+                          Digitally Verified
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Crisp Bottom Seal Role (100% Unobstructed) */}
+                    <div
+                      className={`font-black uppercase tracking-[0.18em] ${
+                        isA5 ? 'text-[6.8px] leading-tight' : 'text-[8.5px] leading-tight'
+                      }`}
+                    >
+                      PROPRIETOR
+                    </div>
                   </div>
-                ) : (
+                </div>
+              ) : (
+                <>
+                  <div className={`${isA5 ? 'text-[8.5px]' : 'text-[10.5px]'} font-extrabold uppercase tracking-wide text-slate-900`}>
+                    For {shop?.shopName || 'Mobile Shop'}
+                  </div>
                   <div
-                    className={`flex w-full items-end justify-center pb-1 italic text-slate-400 ${
+                    className={`my-1.5 flex w-4/5 items-end justify-center border-b border-slate-500 pb-1 italic text-slate-400 ${
                       isA5 ? 'min-h-[30px] text-[8px]' : 'min-h-[44px] text-[9.5px]'
                     }`}
                   >
                     [ Manual Sign &amp; Stamp ]
                   </div>
-                )}
+                </>
+              )}
 
-                <div className={`w-full border-t border-slate-500 pt-1 font-bold text-slate-700 ${isA5 ? 'text-[8px]' : 'text-[9.5px]'}`}>
-                  {shop?.proprietorName} — Authorized Signatory
-                </div>
+              <div className={`mt-1 w-full font-bold text-slate-700 ${isA5 ? 'text-[7.8px]' : 'text-[9.5px]'}`}>
+                {shop?.proprietorName} — Authorized Signatory
               </div>
             </div>
           </div>

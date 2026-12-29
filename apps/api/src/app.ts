@@ -428,7 +428,7 @@ export function createApp(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   // =========================================================================
   // HEALTH & FIRST-RUN SETUP (ZERO HARDCODED SHOP DATA)
   // =========================================================================
-  app.get('/api/health', (c) => c.json({ ok: true, version: '1.0.0' }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: '1.0.1' }));
 
   // Auto-Update Manifest Proxy (Stable vs Development RC channels — cached 5 min, zero secrets!)
   app.get('/api/app-updates/latest', async (c) => {
